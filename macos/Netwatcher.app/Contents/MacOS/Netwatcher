@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+
+PROJECT_DIR="/Users/michaeljones/Projects/netwatcher"
+VENV_PY="$PROJECT_DIR/.venv/bin/python"
+HOST="127.0.0.1"
+PORT="8080"
+
+export NETWATCH_IF="${NETWATCH_IF:-en0}"
+export NETWATCH_STREAM_INTERVAL="${NETWATCH_STREAM_INTERVAL:-1.0}"
+
+LOG_DIR="$HOME/Library/Logs/netwatcher"
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/netwatcher-app.log"
+
+if /usr/bin/curl -fsS "http://$HOST:$PORT/healthz" >/dev/null 2>&1; then
+  /usr/bin/open "http://$HOST:$PORT"
+  exit 0
+fi
+
+if [ ! -x "$VENV_PY" ]; then
+  echo "Netwatcher venv not found at $VENV_PY" >> "$LOG_FILE"
+  /usr/bin/open "http://$HOST:$PORT" || true
+  exit 1
+fi
+
+"$VENV_PY" -m uvicorn netwatcher.api:app --host "$HOST" --port "$PORT" >> "$LOG_FILE" 2>&1 &
+SERVER_PID=$!
+
+for _ in {1..20}; do
+  if /usr/bin/curl -fsS "http://$HOST:$PORT/healthz" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+/usr/bin/open "http://$HOST:$PORT"
+wait "$SERVER_PID"
