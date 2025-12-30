@@ -1,0 +1,1415 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Netwatcher SOC</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #05070c;
+      --panel: #0e1424;
+      --panel-hover: #151d33;
+      --accent: #46ff9a;
+      --accent-2: #3cb4ff;
+      --text: #d9e7ff;
+      --muted: #7381a3;
+      --danger: #ff6b6b;
+      --warning: #ffb86b;
+      --success: #46ff9a;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "SFMono-Regular", "Roboto Mono", Menlo, monospace;
+      background: radial-gradient(circle at 20% 20%, rgba(70,255,154,0.07), transparent 26%),
+                  radial-gradient(circle at 80% 0%, rgba(60,180,255,0.08), transparent 24%),
+                  var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+
+    /* Header */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 20px;
+      background: linear-gradient(90deg, rgba(70,255,154,0.18), rgba(60,180,255,0.08));
+      border-bottom: 1px solid rgba(255,255,255,0.05);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-logo {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      object-fit: cover;
+      box-shadow: 0 0 16px rgba(70,255,154,0.2);
+    }
+    .logo { font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+    .badge { color: var(--accent); font-weight: 700; }
+    .header-stats { display: flex; gap: 20px; font-size: 12px; }
+    .stat-box { text-align: center; }
+    .stat-value { font-size: 18px; font-weight: 700; color: var(--accent); }
+    .stat-label { color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+
+    /* Navigation */
+    nav {
+      display: flex;
+      gap: 4px;
+      padding: 8px 20px;
+      background: rgba(0,0,0,0.3);
+      border-bottom: 1px solid rgba(255,255,255,0.05);
+    }
+    .nav-btn {
+      padding: 8px 16px;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 13px;
+      cursor: pointer;
+      border-radius: 6px;
+      transition: all 0.2s;
+    }
+    .nav-btn:hover { color: var(--text); background: rgba(255,255,255,0.05); }
+    .nav-btn.active { color: var(--accent); border-color: var(--accent); background: rgba(70,255,154,0.1); }
+
+    /* Layout */
+    main { padding: 16px 20px; }
+    .view { display: none; }
+    .view.active { display: block; }
+    .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+    .grid-2 { grid-template-columns: repeat(2, 1fr); }
+    .card {
+      background: var(--panel);
+      border: 1px solid rgba(255,255,255,0.04);
+      border-radius: 10px;
+      padding: 14px 16px;
+      box-shadow: 0 10px 40px rgba(0,0,0,0.45);
+    }
+    .card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    h2, h3 { font-weight: 700; letter-spacing: 0.03em; font-size: 14px; }
+    .muted { color: var(--muted); font-size: 12px; }
+
+    /* Tables */
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 8px; text-align: left; }
+    th { color: var(--muted); font-weight: 600; border-bottom: 1px solid rgba(255,255,255,0.08); text-transform: uppercase; font-size: 11px; }
+    tbody tr { cursor: pointer; transition: background 0.15s; }
+    tbody tr:hover { background: var(--panel-hover); }
+    tr + tr td { border-top: 1px solid rgba(255,255,255,0.04); }
+
+    /* Pills */
+    .pill { padding: 4px 10px; border-radius: 999px; font-weight: 700; font-size: 11px; display: inline-block; }
+    .pill.critical { background: rgba(255,70,70,0.2); color: #ff5555; border: 1px solid rgba(255,70,70,0.4); }
+    .pill.high { background: rgba(255,107,107,0.15); color: var(--danger); border: 1px solid rgba(255,107,107,0.3); }
+    .pill.medium { background: rgba(255,184,107,0.15); color: var(--warning); border: 1px solid rgba(255,184,107,0.3); }
+    .pill.low { background: rgba(70,255,154,0.12); color: var(--accent); border: 1px solid rgba(70,255,154,0.3); }
+    .pill.ok { background: rgba(70,255,154,0.12); color: var(--accent); border: 1px solid rgba(70,255,154,0.3); }
+
+    /* Stat items */
+    .stat-list { display: grid; gap: 6px; max-height: 300px; overflow-y: auto; }
+    .stat-item { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-radius: 8px; background: rgba(255,255,255,0.02); }
+    .stat-item:hover { background: rgba(255,255,255,0.05); cursor: pointer; }
+
+    /* Filters */
+    .filters { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+    .filter-group { display: flex; align-items: center; gap: 6px; }
+    .filter-group label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+    select, input[type="text"], input[type="datetime-local"] {
+      background: rgba(0,0,0,0.3);
+      border: 1px solid rgba(255,255,255,0.1);
+      color: var(--text);
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 12px;
+    }
+    select:focus, input:focus { outline: none; border-color: var(--accent); }
+    button {
+      background: rgba(70,255,154,0.15);
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      padding: 6px 14px;
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    button:hover { background: rgba(70,255,154,0.25); }
+    button.secondary { background: transparent; border-color: var(--muted); color: var(--muted); }
+    button.secondary:hover { border-color: var(--text); color: var(--text); }
+
+    /* Search */
+    .search-box { display: flex; gap: 10px; margin-bottom: 14px; }
+    .search-box input { flex: 1; }
+    .search-help { font-size: 11px; color: var(--muted); margin-top: 6px; }
+    .search-help code { background: rgba(255,255,255,0.1); padding: 2px 6px; border-radius: 4px; }
+
+    /* Modal */
+    .modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.8);
+      z-index: 1000;
+      justify-content: center;
+      align-items: center;
+    }
+    .modal-overlay.active { display: flex; }
+    .modal {
+      background: var(--panel);
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 12px;
+      width: 90%;
+      max-width: 700px;
+      max-height: 80vh;
+      overflow-y: auto;
+      padding: 20px;
+    }
+    .modal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+    .modal-close { background: none; border: none; color: var(--muted); font-size: 24px; cursor: pointer; padding: 0; }
+    .modal-close:hover { color: var(--text); }
+    .modal-section { margin-bottom: 16px; }
+    .modal-section h4 { color: var(--muted); font-size: 11px; text-transform: uppercase; margin-bottom: 8px; }
+    .modal-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    .modal-field { background: rgba(0,0,0,0.2); padding: 8px 12px; border-radius: 6px; }
+    .modal-field-label { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .modal-field-value { font-size: 13px; margin-top: 2px; }
+    .modal-actions { display: flex; gap: 10px; margin-top: 16px; }
+
+    /* Charts */
+    .chart-container { position: relative; height: 200px; }
+    canvas { max-width: 100%; }
+
+    /* Host profile */
+    .host-header { display: flex; gap: 20px; align-items: flex-start; margin-bottom: 20px; }
+    .host-info { flex: 1; }
+    .host-ip { font-size: 24px; font-weight: 700; color: var(--accent); }
+    .host-meta { display: flex; gap: 20px; margin-top: 8px; }
+    .host-stat { text-align: center; padding: 12px 20px; background: rgba(0,0,0,0.2); border-radius: 8px; }
+    .host-stat-value { font-size: 20px; font-weight: 700; }
+    .host-stat-label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+
+    /* Scrollbar */
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 3px; }
+
+    footer { margin-top: 20px; padding: 12px 20px; color: var(--muted); font-size: 11px; text-align: center; border-top: 1px solid rgba(255,255,255,0.05); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img class="brand-logo" src="/static/netwatcher.png" alt="Netwatcher logo" />
+      <div class="logo">Netwatcher / SOC</div>
+    </div>
+    <div class="header-stats">
+      <div class="stat-box">
+        <div class="stat-value" id="stat-alerts">0</div>
+        <div class="stat-label">Alerts 24h</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-value" id="stat-devices">0</div>
+        <div class="stat-label">Devices</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-value" id="stat-bytes">0</div>
+        <div class="stat-label">Traffic 24h</div>
+      </div>
+      <div class="stat-box">
+        <span class="badge">{{ iface }}</span>
+        <div class="stat-label">Interface</div>
+      </div>
+    </div>
+  </header>
+
+  <nav>
+    <button class="nav-btn active" data-view="overview">Overview</button>
+    <button class="nav-btn" data-view="alerts">Alerts</button>
+    <button class="nav-btn" data-view="devices">Devices</button>
+    <button class="nav-btn" data-view="investigate">Investigate</button>
+    <button class="nav-btn" data-view="search">Search</button>
+  </nav>
+
+  <main>
+    <!-- Overview View -->
+    <div id="view-overview" class="view active">
+      <div class="grid">
+        <div class="card">
+          <div class="card-header">
+            <h3>Bytes / Host</h3>
+            <span class="muted">Live</span>
+          </div>
+          <div id="bytes" class="stat-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Packets / Host</h3>
+            <span class="muted">Live</span>
+          </div>
+          <div id="packets" class="stat-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Unique Ports / Host</h3>
+            <span class="muted">Live</span>
+          </div>
+          <div id="ports" class="stat-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Recent Alerts</h3>
+            <button class="secondary" onclick="showView('alerts')">View All</button>
+          </div>
+          <table>
+            <thead><tr><th>Severity</th><th>Type</th><th>Source</th><th>Time</th></tr></thead>
+            <tbody id="recent-alerts"></tbody>
+          </table>
+        </div>
+        <div class="card" style="grid-column: span 2;">
+          <div class="card-header">
+            <h3>Traffic Trend (24h)</h3>
+          </div>
+          <div class="chart-container">
+            <canvas id="traffic-chart"></canvas>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Active Devices</h3>
+            <button class="secondary" onclick="showView('devices')">View All</button>
+          </div>
+          <table>
+            <thead><tr><th>IP</th><th>Vendor</th><th>Last Seen</th></tr></thead>
+            <tbody id="active-devices"></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>Top Talkers</h3>
+          </div>
+          <div class="chart-container">
+            <canvas id="talkers-chart"></canvas>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Alerts View -->
+    <div id="view-alerts" class="view">
+      <div class="card">
+        <div class="card-header">
+          <h3>Alert Timeline</h3>
+        </div>
+        <div class="filters">
+          <div class="filter-group">
+            <label>Severity</label>
+            <select id="filter-severity">
+              <option value="">All</option>
+              <option value="4">Critical</option>
+              <option value="3">High</option>
+              <option value="2">Medium</option>
+              <option value="1">Low</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label>Type</label>
+            <select id="filter-type">
+              <option value="">All</option>
+              <option value="port_scan">Port Scan</option>
+              <option value="bytes_spike">Bytes Spike</option>
+              <option value="dns_flood">DNS Flood</option>
+              <option value="beaconing">Beaconing</option>
+              <option value="lateral_movement">Lateral Movement</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <label>Status</label>
+            <select id="filter-ack">
+              <option value="">All</option>
+              <option value="false">Unacknowledged</option>
+              <option value="true">Acknowledged</option>
+            </select>
+          </div>
+          <button onclick="loadAlerts()">Apply</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Severity</th>
+              <th>Type</th>
+              <th>Source</th>
+              <th>Title</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="alerts-table"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Devices View -->
+    <div id="view-devices" class="view">
+      <div class="card">
+        <div class="card-header">
+          <h3>Device Inventory</h3>
+        </div>
+        <div class="filters">
+          <div class="filter-group">
+            <label>Status</label>
+            <select id="filter-known">
+              <option value="">All</option>
+              <option value="true">Known</option>
+              <option value="false">Unknown</option>
+            </select>
+          </div>
+          <div class="filter-group">
+            <input type="text" id="device-search" placeholder="Search by MAC, vendor, label...">
+          </div>
+          <button onclick="loadDevices()">Search</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>IP</th>
+              <th>MAC</th>
+              <th>Vendor</th>
+              <th>Label</th>
+              <th>First Seen</th>
+              <th>Last Seen</th>
+              <th>Alerts</th>
+            </tr>
+          </thead>
+          <tbody id="devices-table"></tbody>
+        </table>
+      </div>
+
+      <div id="host-profile" class="card" style="margin-top: 14px; display: none;">
+        <div class="host-header">
+          <div class="host-info">
+            <div class="host-ip" id="profile-ip">-</div>
+            <div class="muted">
+              <span id="profile-mac">-</span> &middot; <span id="profile-vendor">-</span>
+            </div>
+            <div id="profile-enrichment" class="muted" style="margin-top: 6px;"></div>
+          </div>
+          <div class="host-meta">
+            <div class="host-stat">
+              <div class="host-stat-value" id="profile-bytes">0</div>
+              <div class="host-stat-label">Bytes 24h</div>
+            </div>
+            <div class="host-stat">
+              <div class="host-stat-value" id="profile-alerts">0</div>
+              <div class="host-stat-label">Alerts 24h</div>
+            </div>
+            <div class="host-stat">
+              <div class="host-stat-value" id="profile-conns">0</div>
+              <div class="host-stat-label">Connections</div>
+            </div>
+          </div>
+        </div>
+        <div class="grid grid-2">
+          <div>
+            <h3 style="margin-bottom: 10px;">Traffic History</h3>
+            <div class="chart-container">
+              <canvas id="host-traffic-chart"></canvas>
+            </div>
+          </div>
+          <div>
+            <h3 style="margin-bottom: 10px;">Recent Alerts</h3>
+            <table>
+              <thead><tr><th>Time</th><th>Type</th><th>Severity</th></tr></thead>
+              <tbody id="profile-alerts-table"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Investigate View -->
+    <div id="view-investigate" class="view">
+      <div class="card">
+        <div class="card-header">
+          <h3>IP Investigation</h3>
+        </div>
+        <div class="search-box">
+          <input type="text" id="investigate-ip" placeholder="Enter IP address (e.g., 34.36.57.103)">
+          <button onclick="investigateIP()">Investigate</button>
+        </div>
+      </div>
+
+      <div id="investigation-results" style="display: none;">
+        <div class="grid" style="margin-top: 14px;">
+          <!-- Enrichment & Summary -->
+          <div class="card">
+            <div class="card-header">
+              <h3>IP Information</h3>
+              <span class="pill" id="inv-type">-</span>
+            </div>
+            <div class="host-ip" id="inv-ip" style="margin-bottom: 10px;">-</div>
+            <div id="inv-enrichment"></div>
+          </div>
+
+          <!-- Traffic Stats -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Traffic (24h)</h3>
+            </div>
+            <div class="host-meta" style="justify-content: flex-start; gap: 10px; flex-wrap: wrap;">
+              <div class="host-stat">
+                <div class="host-stat-value" id="inv-bytes-out">0</div>
+                <div class="host-stat-label">Bytes Out</div>
+              </div>
+              <div class="host-stat">
+                <div class="host-stat-value" id="inv-bytes-in">0</div>
+                <div class="host-stat-label">Bytes In</div>
+              </div>
+              <div class="host-stat">
+                <div class="host-stat-value" id="inv-packets">0</div>
+                <div class="host-stat-label">Packets</div>
+              </div>
+              <div class="host-stat">
+                <div class="host-stat-value" id="inv-peers">0</div>
+                <div class="host-stat-label">Peers</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Alerts -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Alerts</h3>
+              <span id="inv-alert-count" class="muted">0 alerts</span>
+            </div>
+            <table>
+              <thead><tr><th>Time</th><th>Type</th><th>Severity</th></tr></thead>
+              <tbody id="inv-alerts-table"></tbody>
+            </table>
+          </div>
+
+          <!-- Top Destinations -->
+          <div class="card">
+            <div class="card-header">
+              <h3>Top Destinations</h3>
+            </div>
+            <div id="inv-destinations" class="stat-list"></div>
+          </div>
+        </div>
+
+        <!-- Flow Graph -->
+        <div class="card" style="margin-top: 14px;">
+          <div class="card-header">
+            <h3>Traffic Flow</h3>
+            <span class="muted">Click nodes for details</span>
+          </div>
+          <div id="flow-graph" style="height: 400px; position: relative; overflow: hidden;">
+            <svg id="flow-svg" width="100%" height="100%"></svg>
+          </div>
+          <div id="flow-legend" style="margin-top: 10px; display: flex; gap: 20px; font-size: 11px;">
+            <span><span style="display: inline-block; width: 12px; height: 12px; background: var(--accent); border-radius: 50%; margin-right: 4px;"></span> Internal</span>
+            <span><span style="display: inline-block; width: 12px; height: 12px; background: var(--accent-2); border-radius: 50%; margin-right: 4px;"></span> External</span>
+            <span><span style="display: inline-block; width: 12px; height: 12px; background: var(--warning); border-radius: 50%; margin-right: 4px;"></span> Center IP</span>
+          </div>
+        </div>
+
+        <!-- Connection Details -->
+        <div class="card" style="margin-top: 14px;">
+          <div class="card-header">
+            <h3>Connection Details</h3>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>Direction</th>
+                <th>Peer IP</th>
+                <th>Port</th>
+                <th>Protocol</th>
+                <th>Bytes</th>
+                <th>Connections</th>
+              </tr>
+            </thead>
+            <tbody id="inv-connections-table"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Search View -->
+    <div id="view-search" class="view">
+      <div class="card">
+        <div class="card-header">
+          <h3>Search</h3>
+        </div>
+        <div class="search-box">
+          <input type="text" id="search-query" placeholder="ip:192.168.1.1 type:port_scan severity:3">
+          <button onclick="doSearch(0)">Search</button>
+        </div>
+        <div style="margin-top: 8px; display: flex; align-items: center; gap: 16px;">
+          <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+            <input type="checkbox" id="search-unique-ips" onchange="doSearch(0)">
+            <span class="muted">Show one result per IP</span>
+          </label>
+        </div>
+        <div class="search-help">
+          Syntax: <code>ip:192.168.*</code> <code>src_ip:10.0.0.1</code> <code>type:port_scan</code> <code>severity:3</code> <code>mac:aa:bb:cc</code>
+        </div>
+        <div id="search-pagination" style="display: none; margin-top: 14px; justify-content: space-between; align-items: center;">
+          <span id="search-info" class="muted">-</span>
+          <div style="display: flex; gap: 8px;">
+            <button id="search-prev" class="secondary" onclick="searchPrev()" disabled style="padding: 4px 12px;">← Prev</button>
+            <button id="search-next" class="secondary" onclick="searchNext()" disabled style="padding: 4px 12px;">Next →</button>
+          </div>
+        </div>
+        <table style="margin-top: 14px;">
+          <thead>
+            <tr><th>Type</th><th>Details</th></tr>
+          </thead>
+          <tbody id="search-results"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <!-- Alert Detail Modal -->
+  <div class="modal-overlay" id="alert-modal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modal-title">Alert Details</h3>
+        <button class="modal-close" onclick="closeModal()">&times;</button>
+      </div>
+      <div class="modal-section">
+        <div class="modal-grid">
+          <div class="modal-field">
+            <div class="modal-field-label">Time</div>
+            <div class="modal-field-value" id="modal-time">-</div>
+          </div>
+          <div class="modal-field">
+            <div class="modal-field-label">Severity</div>
+            <div class="modal-field-value" id="modal-severity">-</div>
+          </div>
+          <div class="modal-field">
+            <div class="modal-field-label">Source IP</div>
+            <div class="modal-field-value" id="modal-src-ip">-</div>
+          </div>
+          <div class="modal-field">
+            <div class="modal-field-label">Type</div>
+            <div class="modal-field-value" id="modal-type">-</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-section">
+        <h4>Description</h4>
+        <div id="modal-description" style="background: rgba(0,0,0,0.2); padding: 12px; border-radius: 6px;">-</div>
+      </div>
+      <div class="modal-section">
+        <h4>Device Info</h4>
+        <div class="modal-grid" id="modal-device-info"></div>
+      </div>
+      <div class="modal-section">
+        <h4>IP Enrichment <button class="secondary" style="margin-left: 10px; padding: 2px 8px; font-size: 10px;" onclick="loadEnrichment()">Lookup</button></h4>
+        <div id="modal-enrichment" class="modal-grid">
+          <div class="muted">Click "Lookup" to fetch IP information</div>
+        </div>
+      </div>
+      <div class="modal-section">
+        <h4>Raw Data</h4>
+        <pre id="modal-raw" style="background: rgba(0,0,0,0.3); padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 11px;">-</pre>
+      </div>
+      <div class="modal-actions">
+        <button id="modal-ack-btn" onclick="ackAlert()">Acknowledge</button>
+        <button class="secondary" onclick="closeModal()">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <footer>
+    Streaming every {{ stream_interval }}s &middot; Window {{ window_seconds }}s &middot; Passive monitoring only
+  </footer>
+
+<script>
+// State
+let currentAlert = null;
+let trafficChart = null;
+let talkersChart = null;
+let hostTrafficChart = null;
+
+// WebSocket
+const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/stream`;
+let ws;
+
+// Utils
+function fmtBytes(n) {
+  if (n > 1e9) return (n/1e9).toFixed(2) + ' GB';
+  if (n > 1e6) return (n/1e6).toFixed(1) + ' MB';
+  if (n > 1e3) return (n/1e3).toFixed(1) + ' KB';
+  return n + ' B';
+}
+
+function fmtTime(ts) {
+  if (!ts) return '-';
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString();
+}
+
+function fmtAge(ts) {
+  if (!ts) return '-';
+  const age = Date.now()/1000 - ts;
+  if (age < 60) return Math.round(age) + 's ago';
+  if (age < 3600) return Math.round(age/60) + 'm ago';
+  return Math.round(age/3600) + 'h ago';
+}
+
+function severityPill(sev) {
+  const labels = {1: 'low', 2: 'medium', 3: 'high', 4: 'critical'};
+  return `<span class="pill ${labels[sev] || 'medium'}">${labels[sev] || 'unknown'}</span>`;
+}
+
+// Navigation
+function showView(name) {
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('view-' + name).classList.add('active');
+  document.querySelector(`[data-view="${name}"]`).classList.add('active');
+
+  if (name === 'alerts') loadAlerts();
+  if (name === 'devices') loadDevices();
+}
+
+document.querySelectorAll('.nav-btn').forEach(btn => {
+  btn.addEventListener('click', () => showView(btn.dataset.view));
+});
+
+// Overview rendering
+function renderList(el, data, formatter) {
+  el.innerHTML = '';
+  const entries = Object.entries(data).sort((a,b) => b[1] - a[1]).slice(0, 10);
+  for (const [host, value] of entries) {
+    const div = document.createElement('div');
+    div.className = 'stat-item';
+    div.innerHTML = `<span>${host}</span><span>${formatter(value)}</span>`;
+    div.onclick = () => showHostProfile(host);
+    el.appendChild(div);
+  }
+  if (!entries.length) el.innerHTML = '<div class="muted">No data yet...</div>';
+}
+
+function renderRecentAlerts(el, alerts) {
+  el.innerHTML = '';
+  if (!alerts.length) {
+    el.innerHTML = '<tr><td colspan="4"><span class="pill ok">All Clear</span></td></tr>';
+    return;
+  }
+  alerts.slice(0, 5).forEach(a => {
+    const tr = document.createElement('tr');
+    const sev = a.severity || 2;
+    tr.innerHTML = `
+      <td>${severityPill(sev)}</td>
+      <td>${a.type || a.alert_type || '-'}</td>
+      <td>${a.src_ip || '-'}</td>
+      <td>${fmtAge(a.timestamp)}</td>
+    `;
+    tr.onclick = () => showAlertModal(a);
+    el.appendChild(tr);
+  });
+}
+
+function renderActiveDevices(el, devices) {
+  el.innerHTML = '';
+  const entries = Object.entries(devices || {})
+    .sort((a,b) => (b[1].last_seen || 0) - (a[1].last_seen || 0))
+    .slice(0, 5);
+  if (!entries.length) {
+    el.innerHTML = '<tr><td colspan="3" class="muted">No devices yet...</td></tr>';
+    return;
+  }
+  entries.forEach(([ip, info]) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${ip}</td><td>${info.vendor || '-'}</td><td>${fmtAge(info.last_seen)}</td>`;
+    tr.onclick = () => showHostProfile(ip);
+    el.appendChild(tr);
+  });
+}
+
+function renderLive(data) {
+  renderList(document.getElementById('bytes'), data.bytes_per_host || {}, fmtBytes);
+  renderList(document.getElementById('packets'), data.packets_per_host || {}, v => v);
+  renderList(document.getElementById('ports'), data.unique_ports_per_host || {}, v => v + ' ports');
+  renderRecentAlerts(document.getElementById('recent-alerts'), data.alerts || []);
+  renderActiveDevices(document.getElementById('active-devices'), data.devices || {});
+}
+
+// Charts
+function initCharts() {
+  const ctx1 = document.getElementById('traffic-chart').getContext('2d');
+  trafficChart = new Chart(ctx1, {
+    type: 'line',
+    data: { labels: [], datasets: [{
+      label: 'Bytes',
+      data: [],
+      borderColor: '#46ff9a',
+      backgroundColor: 'rgba(70,255,154,0.1)',
+      fill: true,
+      tension: 0.3
+    }]},
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { display: true, grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#7381a3' } },
+        y: { display: true, grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#7381a3' } }
+      }
+    }
+  });
+
+  const ctx2 = document.getElementById('talkers-chart').getContext('2d');
+  talkersChart = new Chart(ctx2, {
+    type: 'doughnut',
+    data: { labels: [], datasets: [{ data: [], backgroundColor: ['#46ff9a', '#3cb4ff', '#ff6b6b', '#ffb86b', '#a855f7'] }]},
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: { legend: { position: 'right', labels: { color: '#d9e7ff', font: { size: 11 } } } }
+    }
+  });
+}
+
+async function loadStats() {
+  try {
+    const resp = await fetch('/api/stats/summary');
+    const stats = await resp.json();
+    document.getElementById('stat-alerts').textContent = stats.total_alerts_24h || 0;
+    document.getElementById('stat-devices').textContent = stats.total_devices || 0;
+    document.getElementById('stat-bytes').textContent = fmtBytes(stats.bytes_24h || 0);
+  } catch (e) { console.error('Failed to load stats', e); }
+}
+
+async function loadTrends() {
+  try {
+    const resp = await fetch('/api/trends/traffic?hours=24&granularity=hour');
+    const data = await resp.json();
+    if (trafficChart && data.timestamps) {
+      trafficChart.data.labels = data.timestamps.map(t => new Date(t*1000).getHours() + ':00');
+      trafficChart.data.datasets[0].data = data.bytes;
+      trafficChart.update();
+    }
+  } catch (e) { console.error('Failed to load trends', e); }
+
+  try {
+    const resp = await fetch('/api/trends/top_talkers?hours=24');
+    const data = await resp.json();
+    if (talkersChart && data.length) {
+      talkersChart.data.labels = data.slice(0,5).map(d => d.src_ip);
+      talkersChart.data.datasets[0].data = data.slice(0,5).map(d => d.bytes);
+      talkersChart.update();
+    }
+  } catch (e) { console.error('Failed to load top talkers', e); }
+}
+
+// Alerts
+async function loadAlerts() {
+  const severity = document.getElementById('filter-severity').value;
+  const type = document.getElementById('filter-type').value;
+  const ack = document.getElementById('filter-ack').value;
+
+  let url = '/api/alerts?limit=100';
+  if (severity) url += `&severity=${severity}`;
+  if (type) url += `&alert_type=${type}`;
+  if (ack) url += `&acknowledged=${ack}`;
+
+  try {
+    const resp = await fetch(url);
+    const data = await resp.json();
+    const tbody = document.getElementById('alerts-table');
+    tbody.innerHTML = '';
+
+    (data.alerts || []).forEach(a => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${fmtTime(a.timestamp)}</td>
+        <td>${severityPill(a.severity)}</td>
+        <td>${a.alert_type}</td>
+        <td>${a.src_ip || '-'}</td>
+        <td>${a.title || '-'}</td>
+        <td>${a.acknowledged ? '<span class="pill ok">Ack</span>' : ''}</td>
+      `;
+      tr.onclick = () => showAlertModal(a);
+      tbody.appendChild(tr);
+    });
+
+    if (!data.alerts?.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted">No alerts found</td></tr>';
+    }
+  } catch (e) { console.error('Failed to load alerts', e); }
+}
+
+// Devices
+async function loadDevices() {
+  const known = document.getElementById('filter-known').value;
+  const search = document.getElementById('device-search').value;
+
+  let url = '/api/devices?limit=100';
+  if (known) url += `&is_known=${known}`;
+  if (search) url += `&search=${encodeURIComponent(search)}`;
+
+  try {
+    const resp = await fetch(url);
+    const data = await resp.json();
+    const tbody = document.getElementById('devices-table');
+    tbody.innerHTML = '';
+
+    (data.devices || []).forEach(d => {
+      const ip = d.ips?.[0]?.ip || '-';
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td>${ip}</td>
+        <td>${d.mac}</td>
+        <td>${d.vendor || '-'}</td>
+        <td>${d.user_label || '-'}</td>
+        <td>${fmtAge(d.first_seen)}</td>
+        <td>${fmtAge(d.last_seen)}</td>
+        <td>${d.alert_count_24h || 0}</td>
+      `;
+      tr.onclick = () => showHostProfile(ip);
+      tbody.appendChild(tr);
+    });
+
+    if (!data.devices?.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="muted">No devices found</td></tr>';
+    }
+  } catch (e) { console.error('Failed to load devices', e); }
+}
+
+// Host profile
+async function showHostProfile(ip) {
+  const profile = document.getElementById('host-profile');
+  profile.style.display = 'block';
+
+  try {
+    const resp = await fetch(`/api/hosts/${ip}`);
+    const data = await resp.json();
+
+    document.getElementById('profile-ip').textContent = ip;
+    document.getElementById('profile-mac').textContent = data.mac || '-';
+    document.getElementById('profile-vendor').textContent = data.vendor || '-';
+    document.getElementById('profile-bytes').textContent = fmtBytes(data.bytes_24h || 0);
+    document.getElementById('profile-alerts').textContent = data.alert_count_24h || 0;
+    document.getElementById('profile-conns').textContent = data.connections_24h || 0;
+
+    // Load enrichment for external IPs
+    document.getElementById('profile-enrichment').innerHTML = 'Loading IP info...';
+    try {
+      const enrichResp = await fetch(`/api/ip/${ip}/enrich?skip_whois=true`);
+      const enrichData = await enrichResp.json();
+      let enrichText = [];
+      if (enrichData.is_private) {
+        enrichText.push('<span class="pill ok">Internal</span>');
+      }
+      if (enrichData.network_name) {
+        enrichText.push(enrichData.network_name);
+      }
+      if (enrichData.hostname) {
+        enrichText.push(enrichData.hostname);
+      }
+      if (enrichData.asn_org) {
+        enrichText.push(enrichData.asn_org);
+      }
+      if (enrichData.tags && enrichData.tags.length) {
+        enrichText.push(enrichData.tags.map(t => `<span class="pill ok" style="font-size: 10px;">${t}</span>`).join(' '));
+      }
+      document.getElementById('profile-enrichment').innerHTML = enrichText.join(' &middot; ') || '';
+    } catch (e) {
+      document.getElementById('profile-enrichment').innerHTML = '';
+    }
+
+    // Load history chart
+    const histResp = await fetch(`/api/hosts/${ip}/history?hours=24&granularity=hour`);
+    const histData = await histResp.json();
+
+    const ctx = document.getElementById('host-traffic-chart').getContext('2d');
+    if (hostTrafficChart) hostTrafficChart.destroy();
+    hostTrafficChart = new Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels: (histData.timestamps || []).map(t => new Date(t*1000).getHours() + ':00'),
+        datasets: [{ label: 'Bytes', data: histData.bytes || [], backgroundColor: '#3cb4ff' }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#7381a3' } },
+          y: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#7381a3' } }
+        }
+      }
+    });
+
+    // Load alerts
+    const alertResp = await fetch(`/api/hosts/${ip}/alerts?hours=168&limit=10`);
+    const alertData = await alertResp.json();
+    const alertTbody = document.getElementById('profile-alerts-table');
+    alertTbody.innerHTML = '';
+    (alertData.alerts || []).forEach(a => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${fmtAge(a.timestamp)}</td><td>${a.alert_type}</td><td>${severityPill(a.severity)}</td>`;
+      alertTbody.appendChild(tr);
+    });
+    if (!alertData.alerts?.length) {
+      alertTbody.innerHTML = '<tr><td colspan="3" class="muted">No alerts</td></tr>';
+    }
+  } catch (e) { console.error('Failed to load host profile', e); }
+}
+
+// Search
+let searchState = { query: '', offset: 0, limit: 50, total: 0, uniqueIps: false };
+
+async function doSearch(offset = 0) {
+  const q = document.getElementById('search-query').value;
+  if (!q) return;
+
+  searchState.query = q;
+  searchState.offset = offset;
+  searchState.uniqueIps = document.getElementById('search-unique-ips')?.checked || false;
+
+  try {
+    let url = `/api/search?q=${encodeURIComponent(q)}&limit=${searchState.limit}&offset=${offset}`;
+    if (searchState.uniqueIps) {
+      url += '&unique_ips=true';
+    }
+    const resp = await fetch(url);
+    const data = await resp.json();
+    searchState.total = data.total || 0;
+
+    const tbody = document.getElementById('search-results');
+    tbody.innerHTML = '';
+
+    (data.results || []).forEach(r => {
+      const tr = document.createElement('tr');
+      tr.style.cursor = 'pointer';
+      tr.innerHTML = `<td><span class="pill ${r.type === 'alert' ? 'medium' : 'ok'}">${r.type}</span></td><td><pre style="margin:0;font-size:11px;">${JSON.stringify(r.data, null, 2).slice(0,300)}...</pre></td>`;
+      if (r.type === 'alert') {
+        tr.onclick = () => showAlertModal(r.data);
+      } else if (r.data?.ip) {
+        tr.onclick = () => quickInvestigate(r.data.ip);
+      }
+      tbody.appendChild(tr);
+    });
+
+    if (!data.results?.length) {
+      tbody.innerHTML = '<tr><td colspan="2" class="muted">No results</td></tr>';
+    }
+
+    // Update pagination
+    updateSearchPagination(data);
+  } catch (e) { console.error('Search failed', e); }
+}
+
+function updateSearchPagination(data) {
+  const pag = document.getElementById('search-pagination');
+  const info = document.getElementById('search-info');
+  const prevBtn = document.getElementById('search-prev');
+  const nextBtn = document.getElementById('search-next');
+
+  if (data.total > 0) {
+    pag.style.display = 'flex';
+    const start = data.offset + 1;
+    const end = Math.min(data.offset + data.results.length, data.total);
+    info.textContent = `Showing ${start}-${end} of ${data.total} results`;
+
+    prevBtn.disabled = data.offset === 0;
+    nextBtn.disabled = !data.has_more;
+  } else {
+    pag.style.display = 'none';
+  }
+}
+
+function searchPrev() {
+  const newOffset = Math.max(0, searchState.offset - searchState.limit);
+  doSearch(newOffset);
+}
+
+function searchNext() {
+  const newOffset = searchState.offset + searchState.limit;
+  if (newOffset < searchState.total) {
+    doSearch(newOffset);
+  }
+}
+
+// Modal
+function showAlertModal(alert) {
+  currentAlert = alert;
+  document.getElementById('modal-title').textContent = alert.title || 'Alert Details';
+  document.getElementById('modal-time').textContent = new Date((alert.timestamp || 0) * 1000).toLocaleString();
+  document.getElementById('modal-severity').innerHTML = severityPill(alert.severity || 2);
+  document.getElementById('modal-src-ip').textContent = alert.src_ip || '-';
+  document.getElementById('modal-type').textContent = alert.alert_type || alert.type || '-';
+  document.getElementById('modal-description').textContent = alert.description || alert.title || '-';
+  document.getElementById('modal-raw').textContent = JSON.stringify(alert.raw_data || alert, null, 2);
+
+  const deviceInfo = document.getElementById('modal-device-info');
+  if (alert.device_info) {
+    deviceInfo.innerHTML = `
+      <div class="modal-field"><div class="modal-field-label">MAC</div><div class="modal-field-value">${alert.device_info.mac || '-'}</div></div>
+      <div class="modal-field"><div class="modal-field-label">Vendor</div><div class="modal-field-value">${alert.device_info.vendor || '-'}</div></div>
+    `;
+  } else {
+    deviceInfo.innerHTML = '<div class="muted">No device info available</div>';
+  }
+
+  document.getElementById('modal-ack-btn').textContent = alert.acknowledged ? 'Acknowledged' : 'Acknowledge';
+  document.getElementById('modal-ack-btn').disabled = alert.acknowledged;
+  document.getElementById('alert-modal').classList.add('active');
+}
+
+function closeModal() {
+  document.getElementById('alert-modal').classList.remove('active');
+  currentAlert = null;
+}
+
+async function ackAlert() {
+  if (!currentAlert?.alert_uuid) return;
+  try {
+    await fetch(`/api/alerts/${currentAlert.alert_uuid}/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    document.getElementById('modal-ack-btn').textContent = 'Acknowledged';
+    document.getElementById('modal-ack-btn').disabled = true;
+    loadAlerts();
+  } catch (e) { console.error('Failed to ack alert', e); }
+}
+
+async function loadEnrichment() {
+  const ip = currentAlert?.src_ip;
+  if (!ip) {
+    document.getElementById('modal-enrichment').innerHTML = '<div class="muted">No IP address available</div>';
+    return;
+  }
+
+  document.getElementById('modal-enrichment').innerHTML = '<div class="muted">Loading...</div>';
+
+  try {
+    const resp = await fetch(`/api/ip/${ip}/enrich`);
+    const data = await resp.json();
+
+    if (data.error) {
+      document.getElementById('modal-enrichment').innerHTML = `<div class="muted">Error: ${data.error}</div>`;
+      return;
+    }
+
+    let html = '';
+
+    // Basic info
+    if (data.is_private) {
+      html += `<div class="modal-field" style="grid-column: span 2;"><div class="modal-field-label">Type</div><div class="modal-field-value"><span class="pill ok">Private/Internal</span></div></div>`;
+    }
+
+    if (data.hostname) {
+      html += `<div class="modal-field"><div class="modal-field-label">Hostname</div><div class="modal-field-value">${data.hostname}</div></div>`;
+    }
+
+    if (data.network_name) {
+      html += `<div class="modal-field"><div class="modal-field-label">Network</div><div class="modal-field-value">${data.network_name}</div></div>`;
+    }
+
+    if (data.asn_org) {
+      html += `<div class="modal-field"><div class="modal-field-label">Organization</div><div class="modal-field-value">${data.asn_org}</div></div>`;
+    }
+
+    if (data.asn_country) {
+      html += `<div class="modal-field"><div class="modal-field-label">Country</div><div class="modal-field-value">${data.asn_country}</div></div>`;
+    }
+
+    if (data.network) {
+      html += `<div class="modal-field"><div class="modal-field-label">CIDR</div><div class="modal-field-value">${data.network}</div></div>`;
+    }
+
+    if (data.abuse_contact) {
+      html += `<div class="modal-field"><div class="modal-field-label">Abuse Contact</div><div class="modal-field-value">${data.abuse_contact}</div></div>`;
+    }
+
+    if (data.tags && data.tags.length) {
+      html += `<div class="modal-field" style="grid-column: span 2;"><div class="modal-field-label">Tags</div><div class="modal-field-value">${data.tags.map(t => `<span class="pill ok" style="margin-right: 4px;">${t}</span>`).join('')}</div></div>`;
+    }
+
+    if (!html) {
+      html = '<div class="muted">No enrichment data available</div>';
+    }
+
+    document.getElementById('modal-enrichment').innerHTML = html;
+  } catch (e) {
+    console.error('Failed to load enrichment', e);
+    document.getElementById('modal-enrichment').innerHTML = '<div class="muted">Failed to load enrichment data</div>';
+  }
+}
+
+// WebSocket
+function connect() {
+  ws = new WebSocket(wsUrl);
+  ws.onmessage = (ev) => renderLive(JSON.parse(ev.data));
+  ws.onclose = () => setTimeout(connect, 2000);
+  ws.onerror = () => ws.close();
+}
+
+// Init
+document.addEventListener('DOMContentLoaded', () => {
+  initCharts();
+  loadStats();
+  loadTrends();
+  connect();
+
+  setInterval(loadStats, 30000);
+  setInterval(loadTrends, 60000);
+});
+
+document.getElementById('search-query').addEventListener('keypress', e => {
+  if (e.key === 'Enter') doSearch();
+});
+
+document.getElementById('investigate-ip').addEventListener('keypress', e => {
+  if (e.key === 'Enter') investigateIP();
+});
+
+// Investigation
+let currentInvestigation = null;
+
+async function investigateIP(ip) {
+  const inputIp = ip || document.getElementById('investigate-ip').value.trim();
+  if (!inputIp) return;
+
+  document.getElementById('investigate-ip').value = inputIp;
+  document.getElementById('investigation-results').style.display = 'none';
+
+  try {
+    const resp = await fetch(`/api/ip/${inputIp}/investigate?hours=24&include_flow=true`);
+    const data = await resp.json();
+    currentInvestigation = data;
+
+    document.getElementById('investigation-results').style.display = 'block';
+
+    // IP and type
+    document.getElementById('inv-ip').textContent = data.ip;
+    const isInternal = data.enrichment?.is_private;
+    document.getElementById('inv-type').textContent = isInternal ? 'Internal' : 'External';
+    document.getElementById('inv-type').className = 'pill ' + (isInternal ? 'ok' : 'medium');
+
+    // Enrichment
+    const enrichEl = document.getElementById('inv-enrichment');
+    let enrichHtml = '';
+    if (data.enrichment) {
+      const e = data.enrichment;
+      if (e.hostname) enrichHtml += `<div><strong>Hostname:</strong> ${e.hostname}</div>`;
+      if (e.network_name) enrichHtml += `<div><strong>Network:</strong> ${e.network_name}</div>`;
+      if (e.asn_org) enrichHtml += `<div><strong>Organization:</strong> ${e.asn_org}</div>`;
+      if (e.asn_country) enrichHtml += `<div><strong>Country:</strong> ${e.asn_country}</div>`;
+      if (e.network) enrichHtml += `<div><strong>CIDR:</strong> ${e.network}</div>`;
+      if (e.abuse_contact) enrichHtml += `<div><strong>Abuse Contact:</strong> ${e.abuse_contact}</div>`;
+      if (e.tags && e.tags.length) {
+        enrichHtml += `<div style="margin-top: 8px;">${e.tags.map(t => `<span class="pill ok" style="margin-right: 4px;">${t}</span>`).join('')}</div>`;
+      }
+    }
+    if (data.device) {
+      enrichHtml += `<div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.1);">`;
+      enrichHtml += `<strong>Device:</strong> ${data.device.vendor || 'Unknown'} (${data.device.mac})`;
+      if (data.device.label) enrichHtml += ` - ${data.device.label}`;
+      enrichHtml += `</div>`;
+    }
+    enrichEl.innerHTML = enrichHtml || '<span class="muted">No enrichment data</span>';
+
+    // Traffic stats
+    document.getElementById('inv-bytes-out').textContent = fmtBytes(data.bytes_out_24h || 0);
+    document.getElementById('inv-bytes-in').textContent = fmtBytes(data.bytes_in_24h || 0);
+    document.getElementById('inv-packets').textContent = (data.packets_24h || 0).toLocaleString();
+    document.getElementById('inv-peers').textContent = data.unique_peers_24h || 0;
+
+    // Alerts
+    document.getElementById('inv-alert-count').textContent = `${data.alert_count_24h} (24h) / ${data.alert_count_7d} (7d)`;
+    const alertTbody = document.getElementById('inv-alerts-table');
+    alertTbody.innerHTML = '';
+    (data.recent_alerts || []).forEach(a => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td>${fmtAge(a.timestamp)}</td><td>${a.type}</td><td>${severityPill(a.severity)}</td>`;
+      alertTbody.appendChild(tr);
+    });
+    if (!data.recent_alerts?.length) {
+      alertTbody.innerHTML = '<tr><td colspan="3" class="muted">No recent alerts</td></tr>';
+    }
+
+    // Top destinations
+    const destEl = document.getElementById('inv-destinations');
+    destEl.innerHTML = '';
+    (data.top_destinations || []).forEach(d => {
+      const div = document.createElement('div');
+      div.className = 'stat-item';
+      div.innerHTML = `<span>${d.ip}</span><span>${fmtBytes(d.bytes)} (${d.connections} conn)</span>`;
+      div.onclick = () => { document.getElementById('investigate-ip').value = d.ip; investigateIP(d.ip); };
+      destEl.appendChild(div);
+    });
+    if (!data.top_destinations?.length) {
+      destEl.innerHTML = '<div class="muted">No connection data</div>';
+    }
+
+    // Connection details table
+    const connTbody = document.getElementById('inv-connections-table');
+    connTbody.innerHTML = '';
+    if (data.flow?.edges) {
+      data.flow.edges.slice(0, 20).forEach(e => {
+        const isOutbound = e.src_ip === data.ip;
+        const peerIp = isOutbound ? e.dst_ip : e.src_ip;
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td><span class="pill ${isOutbound ? 'medium' : 'ok'}">${isOutbound ? '→ OUT' : '← IN'}</span></td>
+          <td style="cursor: pointer;" onclick="investigateIP('${peerIp}')">${peerIp}</td>
+          <td>${e.dst_port || '-'}</td>
+          <td>${e.protocol}</td>
+          <td>${fmtBytes(e.bytes_total)}</td>
+          <td>${e.connection_count}</td>
+        `;
+        connTbody.appendChild(tr);
+      });
+    }
+    if (!data.flow?.edges?.length) {
+      connTbody.innerHTML = '<tr><td colspan="6" class="muted">No connection data</td></tr>';
+    }
+
+    // Render flow graph
+    renderFlowGraph(data.flow);
+
+  } catch (e) {
+    console.error('Investigation failed', e);
+    document.getElementById('investigation-results').style.display = 'block';
+    document.getElementById('inv-enrichment').innerHTML = '<span class="muted">Failed to load investigation data</span>';
+  }
+}
+
+function renderFlowGraph(flow) {
+  const svg = document.getElementById('flow-svg');
+  const container = document.getElementById('flow-graph');
+  svg.innerHTML = '';
+
+  if (!flow || !flow.nodes || !flow.nodes.length) {
+    svg.innerHTML = '<text x="50%" y="50%" text-anchor="middle" fill="#7381a3">No flow data available</text>';
+    return;
+  }
+
+  const width = container.clientWidth;
+  const height = container.clientHeight;
+  const centerX = width / 2;
+  const centerY = height / 2;
+  const radius = Math.min(width, height) / 2 - 60;
+
+  // Position nodes in a radial layout
+  const nodePositions = {};
+  const centerIp = flow.center_ip;
+  nodePositions[centerIp] = { x: centerX, y: centerY };
+
+  const otherNodes = flow.nodes.filter(n => n.ip !== centerIp);
+  const angleStep = (2 * Math.PI) / Math.max(otherNodes.length, 1);
+
+  otherNodes.forEach((node, i) => {
+    const angle = i * angleStep - Math.PI / 2;
+    nodePositions[node.ip] = {
+      x: centerX + radius * Math.cos(angle),
+      y: centerY + radius * Math.sin(angle)
+    };
+  });
+
+  // Draw edges
+  const maxBytes = Math.max(...flow.edges.map(e => e.bytes_total), 1);
+  flow.edges.forEach(edge => {
+    const from = nodePositions[edge.src_ip];
+    const to = nodePositions[edge.dst_ip];
+    if (!from || !to) return;
+
+    const strokeWidth = 1 + (edge.bytes_total / maxBytes) * 4;
+
+    // Draw line
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    line.setAttribute('x1', from.x);
+    line.setAttribute('y1', from.y);
+    line.setAttribute('x2', to.x);
+    line.setAttribute('y2', to.y);
+    line.setAttribute('stroke', 'rgba(70, 255, 154, 0.3)');
+    line.setAttribute('stroke-width', strokeWidth);
+    svg.appendChild(line);
+
+    // Draw arrowhead
+    const angle = Math.atan2(to.y - from.y, to.x - from.x);
+    const arrowSize = 8;
+    const arrowX = to.x - 20 * Math.cos(angle);
+    const arrowY = to.y - 20 * Math.sin(angle);
+
+    const arrow = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+    const points = [
+      [arrowX, arrowY],
+      [arrowX - arrowSize * Math.cos(angle - 0.5), arrowY - arrowSize * Math.sin(angle - 0.5)],
+      [arrowX - arrowSize * Math.cos(angle + 0.5), arrowY - arrowSize * Math.sin(angle + 0.5)]
+    ];
+    arrow.setAttribute('points', points.map(p => p.join(',')).join(' '));
+    arrow.setAttribute('fill', 'rgba(70, 255, 154, 0.6)');
+    svg.appendChild(arrow);
+  });
+
+  // Draw nodes
+  flow.nodes.forEach(node => {
+    const pos = nodePositions[node.ip];
+    if (!pos) return;
+
+    const isCenter = node.ip === centerIp;
+    const nodeRadius = isCenter ? 20 : 15;
+    const color = isCenter ? 'var(--warning)' : (node.is_internal ? 'var(--accent)' : 'var(--accent-2)');
+
+    // Node circle
+    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    circle.setAttribute('cx', pos.x);
+    circle.setAttribute('cy', pos.y);
+    circle.setAttribute('r', nodeRadius);
+    circle.setAttribute('fill', color);
+    circle.setAttribute('stroke', 'rgba(255,255,255,0.3)');
+    circle.setAttribute('stroke-width', '2');
+    circle.style.cursor = 'pointer';
+    circle.onclick = () => investigateIP(node.ip);
+    svg.appendChild(circle);
+
+    // Node label
+    const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    text.setAttribute('x', pos.x);
+    text.setAttribute('y', pos.y + nodeRadius + 14);
+    text.setAttribute('text-anchor', 'middle');
+    text.setAttribute('fill', '#d9e7ff');
+    text.setAttribute('font-size', '10');
+    text.textContent = node.ip;
+    text.style.cursor = 'pointer';
+    text.onclick = () => investigateIP(node.ip);
+    svg.appendChild(text);
+
+    // Bytes label for center node
+    if (isCenter) {
+      const bytesText = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      bytesText.setAttribute('x', pos.x);
+      bytesText.setAttribute('y', pos.y + 4);
+      bytesText.setAttribute('text-anchor', 'middle');
+      bytesText.setAttribute('fill', '#000');
+      bytesText.setAttribute('font-size', '9');
+      bytesText.setAttribute('font-weight', 'bold');
+      bytesText.textContent = fmtBytes(node.bytes_in + node.bytes_out).replace(' ', '');
+      svg.appendChild(bytesText);
+    }
+  });
+}
+
+// Quick investigate from other views
+function quickInvestigate(ip) {
+  document.getElementById('investigate-ip').value = ip;
+  showView('investigate');
+  investigateIP(ip);
+}
+</script>
+</body>
+</html>
