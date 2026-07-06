@@ -7,3 +7,4 @@ __pycache__/
 .DS_Store
 macos/Netwatcher.app/Contents/Resources/app/
 macos/Netwatcher.app/Contents/Resources/venv/
+native/bin/
