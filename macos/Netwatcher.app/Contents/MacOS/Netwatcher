@@ -1,38 +1,108 @@
 #!/bin/bash
+# Netwatcher macOS app launcher.
+#
+# Relocatable: every path below is derived from this script's own location
+# (Contents/MacOS/Netwatcher -> Contents/Resources/...), so the bundle works
+# no matter where it's copied (e.g. /Applications).
 set -euo pipefail
 
-PROJECT_DIR="/Users/michaeljones/Projects/netwatcher"
-VENV_PY="$PROJECT_DIR/.venv/bin/python"
-HOST="127.0.0.1"
-PORT="8080"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONTENTS_DIR="$(dirname "$SCRIPT_DIR")"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+VENV_DIR="$RESOURCES_DIR/venv"
+APP_DIR="$RESOURCES_DIR/app"
+PYTHON_BIN="$VENV_DIR/bin/python"
 
-export NETWATCH_IF="${NETWATCH_IF:-en0}"
-export NETWATCH_STREAM_INTERVAL="${NETWATCH_STREAM_INTERVAL:-1.0}"
+HOST="127.0.0.1"
+PORT="${NETWATCH_PORT:-8080}"
+IFACE="${NETWATCH_IF:-en0}"
+URL="http://$HOST:$PORT"
 
 LOG_DIR="$HOME/Library/Logs/netwatcher"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/netwatcher-app.log"
+PID_FILE="$LOG_DIR/netwatcher-app.pid"
+START_SCRIPT="$LOG_DIR/start-server.sh"
 
-if /usr/bin/curl -fsS "http://$HOST:$PORT/healthz" >/dev/null 2>&1; then
-  /usr/bin/open "http://$HOST:$PORT"
+log() {
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOG_FILE"
+}
+
+fail_dialog() {
+  local message="$1"
+  /usr/bin/osascript -e "display dialog \"$message\" buttons {\"OK\"} default button 1 with icon stop with title \"Netwatcher\"" || true
+  exit 1
+}
+
+open_dashboard_window() {
+  /usr/bin/osascript <<OSA
+tell application "Safari"
+  activate
+  set newDoc to make new document with properties {URL:"$URL"}
+  delay 0.3
+  return id of front window
+end tell
+OSA
+}
+
+safari_window_open() {
+  local window_id="$1"
+  /usr/bin/osascript -e "tell application \"Safari\" to exists window id $window_id" 2>/dev/null
+}
+
+# Already running? Just bring the dashboard back up.
+if /usr/bin/curl -fsS "$URL/healthz" >/dev/null 2>&1; then
+  open_dashboard_window >/dev/null
   exit 0
 fi
 
-if [ ! -x "$VENV_PY" ]; then
-  echo "Netwatcher venv not found at $VENV_PY" >> "$LOG_FILE"
-  /usr/bin/open "http://$HOST:$PORT" || true
-  exit 1
+if [ ! -x "$PYTHON_BIN" ]; then
+  fail_dialog "Netwatcher has not been built yet.\\n\\nRun macos/build_app.sh from the netwatcher repo, then relaunch this app."
 fi
 
-"$VENV_PY" -m uvicorn netwatcher.api:app --host "$HOST" --port "$PORT" >> "$LOG_FILE" 2>&1 &
-SERVER_PID=$!
+log "Starting Netwatcher (interface=$IFACE port=$PORT)"
 
-for _ in {1..20}; do
-  if /usr/bin/curl -fsS "http://$HOST:$PORT/healthz" >/dev/null 2>&1; then
+# Packet capture needs root. Use a native admin-password dialog (via
+# osascript) instead of sudo in a terminal window.
+cat > "$START_SCRIPT" <<EOF
+#!/bin/bash
+cd "$APP_DIR"
+export NETWATCH_IF="$IFACE"
+nohup "$PYTHON_BIN" -m uvicorn netwatcher.api:app --host "$HOST" --port "$PORT" >> "$LOG_FILE" 2>&1 &
+echo \$! > "$PID_FILE"
+EOF
+chmod +x "$START_SCRIPT"
+
+if ! /usr/bin/osascript -e "do shell script \"$START_SCRIPT\" with administrator privileges" >/dev/null 2>>"$LOG_FILE"; then
+  fail_dialog "Netwatcher could not get administrator privileges to start.\\n\\nCheck the log at $LOG_FILE."
+fi
+
+for _ in {1..40}; do
+  if /usr/bin/curl -fsS "$URL/healthz" >/dev/null 2>&1; then
     break
   fi
   sleep 0.5
 done
 
-/usr/bin/open "http://$HOST:$PORT"
-wait "$SERVER_PID"
+if ! /usr/bin/curl -fsS "$URL/healthz" >/dev/null 2>&1; then
+  fail_dialog "Netwatcher did not start in time.\\n\\nCheck the log at $LOG_FILE."
+fi
+
+WINDOW_ID="$(open_dashboard_window)"
+log "Dashboard opened in Safari window $WINDOW_ID"
+
+# Keep the server alive only while the dashboard window is open.
+while [ "$(safari_window_open "$WINDOW_ID")" = "true" ]; do
+  sleep 2
+done
+
+log "Dashboard window closed, stopping server"
+
+if [ -f "$PID_FILE" ]; then
+  SERVER_PID="$(cat "$PID_FILE")"
+  /usr/bin/osascript -e "do shell script \"kill $SERVER_PID\" with administrator privileges" >/dev/null 2>>"$LOG_FILE" || true
+  rm -f "$PID_FILE"
+fi
+
+rm -f "$START_SCRIPT"
+log "Netwatcher stopped"
