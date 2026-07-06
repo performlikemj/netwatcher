@@ -52,6 +52,22 @@ Environment knobs:
 - `NETWATCH_NOTIFY_URLS` (comma-separated Apprise URLs, default empty): e.g. `mailto://me@home`, `pushover://token/user`, `slack://token/chan`
 - `NETWATCH_NOTIFY_COOLDOWN` (default `300`): seconds to suppress repeat notifications for same alert key
 
+## macOS app bundle (drag to /Applications)
+Build a self-contained app bundle that runs from `/Applications` and prompts for admin credentials:
+
+```bash
+./macos/build_app.sh
+```
+
+This copies the source tree and a fresh virtualenv (with netwatcher installed) into
+`macos/Netwatcher.app/Contents/Resources/{app,venv}`. Then copy `macos/Netwatcher.app`
+into `/Applications` and double-click it. The app uses a native macOS admin-password
+dialog (via `osascript`, not a Terminal `sudo` prompt) to start packet capture, waits
+for `/healthz` to come up, and opens a dedicated Safari window for the dashboard.
+Closing that window stops the server. Re-launching the app while the server is
+already running just opens a new dashboard window instead of starting a second copy.
+See `SOP.md` for day-to-day use and troubleshooting.
+
 ## Interpreting the dashboard
 - Bytes / Host: total bytes sent by each source IP inside the current window.
 - Packets / Host: packet count per source IP inside the window.
@@ -60,6 +76,9 @@ Environment knobs:
   - `port_scan`: source hit >= `NETWATCH_PORTSCAN_PORTS` distinct destination ports within the window.
 - `bytes_spike`: single packet exceeded `mu + sigma*NETWATCH_BYTES_SIGMA` for that host within the window.
 - Devices table: last seen MAC/vendor guess (common OUIs only); data appears after the first few packets that include L2 headers.
+
+## Documentation
+See `docs/USER-GUIDE.md` for the full owner's manual (dashboard tour, alert triage workflow, rule tuning, config reference).
 
 ## Safety
 - Read-only monitoring; no packets are modified or blocked.
