@@ -94,6 +94,19 @@ class DNSQuery:
     id: int | None = None
 
 
+@dataclass
+class Report:
+    """AI-generated security report."""
+    summary_markdown: str
+    report_uuid: str = field(default_factory=lambda: str(uuid.uuid4()))
+    period_start: float | None = None
+    period_end: float | None = None
+    generated_at: float = field(default_factory=time.time)
+    model: str | None = None
+    digest_json: str | None = None
+    id: int | None = None
+
+
 class AlertRepository:
     """Repository for alert CRUD operations."""
 
@@ -267,6 +280,16 @@ class AlertRepository:
             tuple(params)
         )
         return row["cnt"] if row else 0
+
+    async def cleanup_old(self, days: int = 90) -> int:
+        """Delete alerts older than specified days."""
+        cutoff = time.time() - (days * 86400)
+        cursor = await self.db.execute(
+            "DELETE FROM alerts WHERE timestamp < ?",
+            (cutoff,)
+        )
+        await self.db.commit()
+        return cursor.rowcount
 
     def _row_to_alert(self, row: dict) -> Alert:
         """Convert database row to Alert object."""
@@ -809,4 +832,55 @@ class DNSRepository:
             response_ip=row.get("response_ip"),
             is_anomalous=bool(row.get("is_anomalous")),
             anomaly_reason=row.get("anomaly_reason"),
+        )
+
+
+class ReportRepository:
+    """Repository for AI-generated report records."""
+
+    def __init__(self, db: Database):
+        self.db = db
+
+    async def create(self, report: Report) -> str:
+        """Persist a report and return its UUID."""
+        await self.db.insert("reports", {
+            "report_uuid": report.report_uuid,
+            "period_start": report.period_start,
+            "period_end": report.period_end,
+            "generated_at": report.generated_at,
+            "model": report.model,
+            "summary_markdown": report.summary_markdown,
+            "digest_json": report.digest_json,
+        })
+        return report.report_uuid
+
+    async def get_by_uuid(self, report_uuid: str) -> Report | None:
+        """Get a report by UUID."""
+        row = await self.db.fetch_one(
+            "SELECT * FROM reports WHERE report_uuid = ?",
+            (report_uuid,)
+        )
+        if not row:
+            return None
+        return self._row_to_report(row)
+
+    async def list_recent(self, limit: int = 20) -> list[Report]:
+        """List recent reports, newest first."""
+        rows = await self.db.fetch_all(
+            "SELECT * FROM reports ORDER BY generated_at DESC LIMIT ?",
+            (limit,)
+        )
+        return [self._row_to_report(row) for row in rows]
+
+    def _row_to_report(self, row: dict) -> Report:
+        """Convert database row to Report object."""
+        return Report(
+            id=row["id"],
+            report_uuid=row["report_uuid"],
+            period_start=row.get("period_start"),
+            period_end=row.get("period_end"),
+            generated_at=row.get("generated_at"),
+            model=row.get("model"),
+            summary_markdown=row.get("summary_markdown"),
+            digest_json=row.get("digest_json"),
         )

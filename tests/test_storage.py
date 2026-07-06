@@ -194,6 +194,25 @@ class TestAlertRepository:
         assert total == 2
         assert high_sev == 1
 
+    def test_cleanup_old_alerts(self, db, event_loop):
+        """Old alerts are deleted while recent ones are kept."""
+        repo = AlertRepository(db)
+
+        async def run_test():
+            now = time.time()
+            old = now - (100 * 86400)  # 100 days old
+            await repo.create(Alert(alert_type="old", title="Old", timestamp=old))
+            await repo.create(Alert(alert_type="recent", title="Recent", timestamp=now))
+
+            deleted = await repo.cleanup_old(days=90)
+            remaining = await repo.search()
+            return deleted, remaining
+
+        deleted, remaining = event_loop.run_until_complete(run_test())
+        assert deleted == 1
+        assert len(remaining) == 1
+        assert remaining[0].alert_type == "recent"
+
 
 class TestDeviceRepository:
     def test_upsert_device(self, db, event_loop):

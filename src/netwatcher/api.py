@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
+from collections import deque
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -12,9 +15,18 @@ from fastapi.templating import Jinja2Templates
 
 from .analytics import TrafficAnalyzer
 from .config import load_settings
+from .detectors import (
+    BaselineLearner,
+    ConnectionPatternDetector,
+    DetectorAlert,
+    DNSAnomalyDetector,
+)
+from .flows import FlowAggregator
+from .ids.correlator import AlertCorrelator, create_correlator_from_config
 from .packet_source import BasePacketSource, ScapyPacketSource
 from .device_registry import DeviceRegistry
 from .notify import Notifier
+from .rules.engine import RuleEngine
 from .storage import (
     Database,
     Alert,
@@ -23,12 +35,16 @@ from .storage import (
     ConnectionRepository,
     Device,
     DeviceRepository,
+    DNSQuery,
     DNSRepository,
+    ReportRepository,
     TrafficRepository,
     TrafficSummary,
 )
+from .reports import ReportGenerator, ReportError, ReportUnavailable
 from .models import (
     AckRequest,
+    SuppressRequest,
     AlertResponse,
     AlertListResponse,
     DeviceUpdate,
@@ -45,6 +61,7 @@ from .models import (
     TrafficFlowResponse,
     FlowNode,
     FlowEdge,
+    ReportGenerateRequest,
 )
 from .enrichment import enrich_ip, enrichment_to_dict, is_private_ip
 
@@ -62,6 +79,22 @@ analyzer = TrafficAnalyzer(
 registry = DeviceRegistry()
 notifier = Notifier(settings.notify_urls, cooldown_seconds=settings.notify_cooldown)
 
+# Detection stack
+dns_detector = DNSAnomalyDetector()
+connection_detector = ConnectionPatternDetector()
+baseline_detector = BaselineLearner()
+
+# Flow aggregation + bounded buffers feeding the persist/alert loops
+flow_aggregator = FlowAggregator()
+_dns_buffer: deque = deque(maxlen=10000)
+_detector_alert_q: deque = deque(maxlen=10000)
+
+# Rule engine (initialized on startup)
+rule_engine: RuleEngine | None = None
+
+# IDS correlator (initialized on startup when enabled)
+correlator: AlertCorrelator | None = None
+
 # Storage components (initialized on startup)
 db: Database | None = None
 alert_repo: AlertRepository | None = None
@@ -69,11 +102,16 @@ device_repo: DeviceRepository | None = None
 traffic_repo: TrafficRepository | None = None
 connection_repo: ConnectionRepository | None = None
 dns_repo: DNSRepository | None = None
+report_repo: ReportRepository | None = None
+
+# AI report generation (initialized on startup)
+report_generator: ReportGenerator | None = None
 
 packet_source: BasePacketSource | None = None
 alert_task: asyncio.Task | None = None
 persist_task: asyncio.Task | None = None
 cleanup_task: asyncio.Task | None = None
+report_task: asyncio.Task | None = None
 app = FastAPI(title="Netwatcher SOC", version="0.1.0")
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "dashboard"))
@@ -86,8 +124,9 @@ app.mount(
 
 @app.on_event("startup")
 async def startup_event():
-    global packet_source, alert_task, persist_task, cleanup_task
-    global db, alert_repo, device_repo, traffic_repo, connection_repo, dns_repo
+    global packet_source, alert_task, persist_task, cleanup_task, report_task, rule_engine
+    global db, alert_repo, device_repo, traffic_repo, connection_repo, dns_repo, report_repo
+    global report_generator, correlator
 
     # Initialize database
     db = Database(settings.db_path)
@@ -97,15 +136,37 @@ async def startup_event():
     traffic_repo = TrafficRepository(db)
     connection_repo = ConnectionRepository(db)
     dns_repo = DNSRepository(db)
+    report_repo = ReportRepository(db)
     logger.info("Storage initialized")
+
+    # Initialize the AI report generator
+    report_generator = ReportGenerator(
+        alert_repo=alert_repo,
+        traffic_repo=traffic_repo,
+        dns_repo=dns_repo,
+        connection_repo=connection_repo,
+        device_repo=device_repo,
+        report_repo=report_repo,
+        helper_path=settings.ai_helper_path,
+        model_label=settings.ai_model_label,
+        timeout_seconds=settings.ai_timeout,
+    )
+
+    # Initialize rule engine (create rules dir, load rules, watch for changes)
+    if settings.rules_enabled:
+        try:
+            Path(settings.rules_dir).mkdir(parents=True, exist_ok=True)
+            rule_engine = RuleEngine(rules_path=settings.rules_dir)
+            rule_engine.load_rules()
+            rule_engine.start_hot_reload()
+            logger.info("Rule engine initialized from %s", settings.rules_dir)
+        except Exception:
+            logger.exception("Failed to initialize rule engine")
+            rule_engine = None
 
     # Start packet capture
     packet_source = ScapyPacketSource(iface=settings.iface, bpf_filter=settings.bpf_filter)
     try:
-        def _handle(ev):
-            analyzer.observe(ev)
-            registry.observe(ev)
-
         packet_source.start(_handle)
     except PermissionError as exc:  # pragma: no cover - depends on runtime perms
         logger.error("Permission denied starting sniffer on %s: %s", settings.iface, exc)
@@ -114,17 +175,38 @@ async def startup_event():
         logger.exception("Failed to start packet source")
         raise
 
+    # Start IDS correlator (enriches Suricata/Snort alerts and persists them)
+    if settings.ids_enabled:
+        try:
+            correlator = await create_correlator_from_config(
+                _build_ids_config(),
+                alert_repo=alert_repo,
+                device_repo=device_repo,
+                connection_repo=connection_repo,
+            )
+            await correlator.start(_ids_alert_callback)
+            logger.info("IDS correlator started (source=%s)", settings.ids_source)
+        except Exception:
+            logger.exception("Failed to start IDS correlator")
+            correlator = None
+
     # Start background tasks
     alert_task = asyncio.create_task(_alert_loop())
     persist_task = asyncio.create_task(_persist_loop())
     cleanup_task = asyncio.create_task(_cleanup_loop())
+    if settings.report_schedule:
+        report_task = asyncio.create_task(_report_loop())
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     if packet_source:
         packet_source.stop()
-    for task in [alert_task, persist_task, cleanup_task]:
+    if correlator:
+        await correlator.stop()
+    if rule_engine:
+        rule_engine.stop_hot_reload()
+    for task in [alert_task, persist_task, cleanup_task, report_task]:
         if task:
             task.cancel()
             try:
@@ -133,6 +215,69 @@ async def shutdown_event():
                 pass
     if db:
         await db.close()
+
+
+def _build_ids_config() -> dict:
+    """Assemble the nested config dict create_correlator_from_config expects."""
+    return {
+        "ids": {
+            "enabled": settings.ids_enabled,
+            "source": settings.ids_source,
+            "suricata": {
+                "eve_path": settings.ids_suricata_eve_path,
+            },
+            "snort": {
+                "spool_dir": settings.ids_snort_spool_dir,
+                "prefix": settings.ids_snort_prefix,
+                "alert_file": settings.ids_snort_alert_file,
+            },
+            "correlation_window": settings.ids_correlation_window,
+            "min_priority": settings.ids_min_priority,
+        }
+    }
+
+
+async def _ids_alert_callback(alert) -> None:
+    """Forward a correlated IDS alert to the notifier.
+
+    Persistence is handled inside the correlator; here we only surface the
+    alert through the same notification path as the analyzer/detector alerts.
+    """
+    try:
+        devices = registry.snapshot().get("devices", {})
+        await notifier.notify([{
+            "type": f"ids_{alert.source}",
+            "src_ip": alert.src_ip,
+            "dst_ip": alert.dst_ip,
+            "title": alert.signature_name,
+            "description": f"IDS alert from {alert.source}: {alert.signature_name}",
+        }], devices=devices)
+    except Exception:  # pragma: no cover - defensive
+        logger.exception("Failed to notify IDS alert")
+
+
+def _handle(ev) -> None:
+    """Process a captured packet event on the sniffer thread."""
+    analyzer.observe(ev)
+    registry.observe(ev)
+    flow_aggregator.observe(ev)
+
+    if ev.dns_query is not None:
+        _dns_buffer.append(ev.dns_query)
+
+    if settings.detectors_enabled:
+        _run_detectors(ev)
+
+
+def _run_detectors(ev) -> None:
+    """Feed an event through each detector and queue resulting alerts."""
+    try:
+        _detector_alert_q.extend(connection_detector.observe(ev))
+        _detector_alert_q.extend(baseline_detector.observe(ev))
+        if ev.dns_query is not None:
+            _detector_alert_q.extend(dns_detector.observe(ev))
+    except Exception:  # pragma: no cover - defensive
+        logger.exception("Detector processing failed")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -176,6 +321,77 @@ async def health():
     return {"status": "ok"}
 
 
+def _is_suppressed(alert_dict: dict) -> bool:
+    """Return True if the rules gate should drop this alert.
+
+    When rules are disabled or the engine is unavailable, nothing is suppressed.
+    """
+    if not settings.rules_enabled or rule_engine is None:
+        return False
+    try:
+        return rule_engine.should_suppress(alert_dict)
+    except Exception:  # pragma: no cover - defensive
+        logger.exception("Rule suppression check failed")
+        return False
+
+
+def _detector_alert_to_alert(da: DetectorAlert) -> Alert:
+    """Convert a DetectorAlert into a persistable Alert."""
+    return Alert(
+        alert_type=da.alert_type,
+        title=da.title,
+        timestamp=da.timestamp,
+        severity=da.severity,
+        src_ip=da.src_ip,
+        dst_ip=da.dst_ip,
+        src_port=da.src_port,
+        dst_port=da.dst_port,
+        protocol=da.protocol,
+        description=da.description,
+        raw_data=da.details,
+    )
+
+
+async def _drain_detector_alerts() -> list[dict]:
+    """Drain queued detector alerts, gate, persist, and return notify dicts.
+
+    Returns the alert dicts that survived the rules gate so the caller can
+    forward them to the notifier.
+    """
+    notify_dicts: list[dict] = []
+    while True:
+        try:
+            da = _detector_alert_q.popleft()
+        except IndexError:
+            break
+
+        gate_dict = {
+            "type": da.alert_type,
+            "src_ip": da.src_ip,
+            "dst_ip": da.dst_ip,
+            "severity": da.severity,
+        }
+        if _is_suppressed(gate_dict):
+            continue
+
+        if alert_repo:
+            try:
+                await alert_repo.create(_detector_alert_to_alert(da))
+            except Exception:
+                logger.exception("Failed to persist detector alert")
+
+        notify_dicts.append({
+            "type": da.alert_type,
+            "src_ip": da.src_ip,
+            "dst_ip": da.dst_ip,
+            "severity": da.severity,
+            "title": da.title,
+            "description": da.description,
+        })
+
+    return notify_dicts
+
+
 async def _alert_loop():
     """Check for alerts, persist them, and send notifications."""
     while True:
@@ -184,9 +400,12 @@ async def _alert_loop():
             devices = registry.snapshot().get("devices", {})
             alerts = snap.get("alerts", [])
 
-            # Persist alerts to database
-            if alerts and alert_repo:
-                for alert_data in alerts:
+            # Gate analyzer alerts through the rules engine
+            kept_alerts = [a for a in alerts if not _is_suppressed(a)]
+
+            # Persist analyzer alerts to database
+            if kept_alerts and alert_repo:
+                for alert_data in kept_alerts:
                     alert = Alert(
                         alert_type=alert_data.get("type", "unknown"),
                         title=_alert_title(alert_data),
@@ -199,7 +418,10 @@ async def _alert_loop():
                     except Exception:
                         logger.exception("Failed to persist alert")
 
-            await notifier.notify(alerts, devices=devices)
+            # Drain, gate, persist detector alerts
+            detector_notifications = await _drain_detector_alerts()
+
+            await notifier.notify(kept_alerts + detector_notifications, devices=devices)
         except Exception:
             logger.exception("Alert loop failed")
         await asyncio.sleep(settings.stream_interval)
@@ -244,6 +466,32 @@ async def _persist_loop():
                 device_id = await device_repo.upsert(device)
                 await device_repo.add_ip(device_id, ip, now)
 
+            # Persist aggregated connection flows
+            if connection_repo:
+                for conn in flow_aggregator.drain():
+                    try:
+                        await connection_repo.record(conn)
+                    except Exception:
+                        logger.exception("Failed to persist connection flow")
+
+            # Persist buffered DNS queries
+            if dns_repo:
+                while True:
+                    try:
+                        info = _dns_buffer.popleft()
+                    except IndexError:
+                        break
+                    try:
+                        await dns_repo.record(DNSQuery(
+                            src_ip=info.src_ip,
+                            query_name=info.query_name,
+                            timestamp=info.timestamp,
+                            query_type=info.query_type,
+                            response_ip=info.response_ip,
+                        ))
+                    except Exception:
+                        logger.exception("Failed to persist DNS query")
+
         except Exception:
             logger.exception("Persist loop failed")
 
@@ -259,8 +507,66 @@ async def _cleanup_loop():
                 if deleted:
                     logger.info(f"Cleaned up {deleted} old traffic records")
 
+            if alert_repo:
+                deleted = await alert_repo.cleanup_old(days=settings.retention_alerts_days)
+                if deleted:
+                    logger.info(f"Cleaned up {deleted} old alert records")
+
+            if dns_repo:
+                deleted = await dns_repo.cleanup_old(days=settings.retention_traffic_days)
+                if deleted:
+                    logger.info(f"Cleaned up {deleted} old DNS records")
+
+            if connection_repo:
+                deleted = await connection_repo.cleanup_old(hours=settings.retention_traffic_days * 24)
+                if deleted:
+                    logger.info(f"Cleaned up {deleted} old connection records")
+
         except Exception:
             logger.exception("Cleanup loop failed")
+
+
+def _seconds_until_daily(schedule: str, now: datetime | None = None) -> float:
+    """Seconds from ``now`` until the next 'daily@HH:MM' local occurrence."""
+    now = now or datetime.now()
+    _, _, hhmm = schedule.partition("@")
+    hour_s, _, minute_s = hhmm.partition(":")
+    hour = int(hour_s)
+    minute = int(minute_s) if minute_s else 0
+
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now:
+        target = target + timedelta(days=1)
+    return (target - now).total_seconds()
+
+
+async def _report_loop():
+    """Generate a daily AI report on the configured 'daily@HH:MM' schedule."""
+    while True:
+        try:
+            delay = _seconds_until_daily(settings.report_schedule)
+        except Exception:
+            logger.exception("Invalid report schedule %r; disabling", settings.report_schedule)
+            return
+
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            raise
+
+        if not report_generator:
+            continue
+
+        try:
+            report = await report_generator.generate(hours=24)
+            await notifier.send_text(
+                "Netwatcher daily report",
+                _report_first_line(report.summary_markdown) or "Report generated",
+            )
+        except (ReportUnavailable, ReportError) as exc:
+            logger.warning("Daily report generation skipped: %s", exc)
+        except Exception:
+            logger.exception("Daily report loop failed")
 
 
 def _alert_title(alert_data: dict) -> str:
@@ -373,8 +679,12 @@ async def acknowledge_alert(alert_uuid: str, body: AckRequest):
 
 
 @app.post("/api/alerts/{alert_uuid}/suppress")
-async def suppress_alert(alert_uuid: str):
-    """Suppress an alert."""
+async def suppress_alert(alert_uuid: str, body: SuppressRequest | None = None):
+    """Suppress an alert.
+
+    The optional request body may carry a suppression scope/duration; the
+    dashboard also POSTs with no body, which simply marks this alert suppressed.
+    """
     if not alert_repo:
         return JSONResponse({"error": "Storage not initialized"}, status_code=503)
 
@@ -382,7 +692,146 @@ async def suppress_alert(alert_uuid: str):
     if not success:
         return JSONResponse({"error": "Alert not found"}, status_code=404)
 
-    return {"status": "suppressed", "alert_uuid": alert_uuid}
+    result = {"status": "suppressed", "alert_uuid": alert_uuid}
+    if body is not None:
+        result["scope"] = body.scope
+        result["duration_hours"] = body.duration_hours
+    return result
+
+
+def _device_context(device) -> dict:
+    """Shape a Device for the alert-context payload."""
+    return {
+        "mac": device.mac,
+        "vendor": device.vendor,
+        "label": device.user_label,
+        "is_known": device.is_known,
+        "first_seen": device.first_seen,
+        "last_seen": device.last_seen,
+    }
+
+
+@app.get("/api/alerts/{alert_uuid}/context")
+async def get_alert_context(alert_uuid: str, window_minutes: int = 15):
+    """Return an alert with the surrounding devices, connections, DNS, and alerts.
+
+    Related connections/DNS/alerts are drawn from a +/- window_minutes span around
+    the anchor alert's timestamp so the operator can see what else was happening.
+    """
+    if not alert_repo:
+        return JSONResponse({"error": "Storage not initialized"}, status_code=503)
+
+    alert = await alert_repo.get_by_id(alert_uuid)
+    if not alert:
+        return JSONResponse({"error": "Alert not found"}, status_code=404)
+
+    window_seconds = window_minutes * 60
+    win_start = alert.timestamp - window_seconds
+    win_end = alert.timestamp + window_seconds
+
+    # Anchor alert response, with src device_info (matches GET /api/alerts/{uuid}).
+    alert_resp = _alert_to_response(alert)
+    src_device = None
+    dst_device = None
+    if device_repo:
+        if alert.src_ip:
+            src_device = await device_repo.get_by_ip(alert.src_ip)
+            if src_device:
+                alert_resp.device_info = {
+                    "mac": src_device.mac,
+                    "vendor": src_device.vendor,
+                    "label": src_device.user_label,
+                    "is_known": src_device.is_known,
+                }
+        if alert.dst_ip:
+            dst_device = await device_repo.get_by_ip(alert.dst_ip)
+
+    # Related connections/DNS: fetch a span covering the window, filter in Python.
+    related_connections: list[dict] = []
+    related_dns: list[dict] = []
+    if alert.src_ip:
+        # Cover from now back to the window start (alerts may be historical).
+        span_hours = max(1, int((time.time() - win_start) / 3600) + 1)
+
+        if connection_repo:
+            conns = await connection_repo.get_for_host(alert.src_ip, hours=span_hours, limit=1000)
+            for c in conns:
+                if win_start <= c.start_time <= win_end:
+                    related_connections.append({
+                        "start_time": c.start_time,
+                        "src_ip": c.src_ip,
+                        "dst_ip": c.dst_ip,
+                        "src_port": c.src_port,
+                        "dst_port": c.dst_port,
+                        "protocol": c.protocol,
+                        "bytes_sent": c.bytes_sent,
+                        "packet_count": c.packet_count,
+                    })
+                if len(related_connections) >= 50:
+                    break
+
+        if dns_repo:
+            dns_rows = await dns_repo.get_for_host(alert.src_ip, hours=span_hours, limit=1000)
+            for q in dns_rows:
+                if win_start <= q.timestamp <= win_end:
+                    related_dns.append({
+                        "timestamp": q.timestamp,
+                        "query_name": q.query_name,
+                        "query_type": q.query_type,
+                        "response_ip": q.response_ip,
+                        "is_anomalous": q.is_anomalous,
+                        "anomaly_reason": q.anomaly_reason,
+                    })
+                if len(related_dns) >= 50:
+                    break
+
+    # Related alerts in the window sharing the same source, excluding the anchor.
+    related_alerts: list[dict] = []
+    sibling_alerts = await alert_repo.search(
+        start=win_start,
+        end=win_end,
+        src_ip=alert.src_ip,
+        limit=100,
+    )
+    for a in sibling_alerts:
+        if a.alert_uuid == alert_uuid:
+            continue
+        related_alerts.append({
+            "alert_uuid": a.alert_uuid,
+            "timestamp": a.timestamp,
+            "alert_type": a.alert_type,
+            "severity": a.severity,
+            "title": a.title,
+            "src_ip": a.src_ip,
+            "dst_ip": a.dst_ip,
+            "acknowledged": a.acknowledged,
+            "suppressed": a.suppressed,
+        })
+        if len(related_alerts) >= 100:
+            break
+
+    # Traffic stats for the source IP over the window.
+    traffic = None
+    if connection_repo and alert.src_ip:
+        span_hours = max(1, int((time.time() - win_start) / 3600) + 1)
+        stats = await connection_repo.get_traffic_stats(alert.src_ip, hours=span_hours)
+        traffic = {
+            "bytes_in": stats["bytes_in"],
+            "bytes_out": stats["bytes_out"],
+            "packets": stats["packets"],
+            "unique_peers": stats["unique_peers"],
+        }
+
+    return {
+        "alert": alert_resp.model_dump(),
+        "device": _device_context(src_device) if src_device else None,
+        "dst_device": _device_context(dst_device) if dst_device else None,
+        "window_minutes": window_minutes,
+        "related_connections": related_connections,
+        "related_dns": related_dns,
+        "related_alerts": related_alerts,
+        "traffic": traffic,
+    }
 
 
 # ============ Host/Device Endpoints ============
@@ -952,6 +1401,95 @@ async def get_stats_summary():
             stats.packets_24h = sum(t.get("packets", 0) for t in trends)
 
     return stats
+
+
+# ============ Report Endpoints ============
+
+def _report_first_line(summary_markdown: str | None) -> str:
+    """First non-empty line of a report, stripped of leading markdown heading."""
+    if not summary_markdown:
+        return ""
+    for line in summary_markdown.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped.lstrip("#").strip()
+    return ""
+
+
+@app.post("/api/reports/generate")
+async def generate_report(body: ReportGenerateRequest | None = None):
+    """Generate an on-device AI security report over the past N hours."""
+    if not report_generator:
+        return JSONResponse(
+            {"detail": "Report generator not initialized"}, status_code=503
+        )
+
+    hours = body.hours if body is not None else 24
+    try:
+        report = await report_generator.generate(hours)
+    except ReportUnavailable as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=503)
+    except ReportError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=503)
+
+    return {
+        "report_uuid": report.report_uuid,
+        "period_start": report.period_start,
+        "period_end": report.period_end,
+        "generated_at": report.generated_at,
+        "model": report.model,
+        "summary_markdown": report.summary_markdown,
+    }
+
+
+@app.get("/api/reports")
+async def list_reports(limit: int = 20):
+    """List recent reports with a one-line preview."""
+    if not report_repo:
+        return {"reports": []}
+
+    reports = await report_repo.list_recent(limit=limit)
+    return {
+        "reports": [
+            {
+                "report_uuid": r.report_uuid,
+                "period_start": r.period_start,
+                "period_end": r.period_end,
+                "generated_at": r.generated_at,
+                "model": r.model,
+                "first_line": _report_first_line(r.summary_markdown),
+            }
+            for r in reports
+        ]
+    }
+
+
+@app.get("/api/reports/{report_uuid}")
+async def get_report(report_uuid: str):
+    """Get a full report with its parsed digest."""
+    if not report_repo:
+        return JSONResponse({"error": "Storage not initialized"}, status_code=503)
+
+    report = await report_repo.get_by_uuid(report_uuid)
+    if not report:
+        return JSONResponse({"error": "Report not found"}, status_code=404)
+
+    digest = None
+    if report.digest_json:
+        try:
+            digest = json.loads(report.digest_json)
+        except (ValueError, TypeError):
+            digest = None
+
+    return {
+        "report_uuid": report.report_uuid,
+        "period_start": report.period_start,
+        "period_end": report.period_end,
+        "generated_at": report.generated_at,
+        "model": report.model,
+        "summary_markdown": report.summary_markdown,
+        "digest": digest,
+    }
 
 
 # ============ Helper Functions ============

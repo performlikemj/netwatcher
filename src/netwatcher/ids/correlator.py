@@ -222,15 +222,21 @@ class AlertCorrelator:
             enriched.dst_device_vendor = device.get("vendor")
             enriched.dst_device_label = device.get("label")
 
-        # Find related connections
-        if self.connection_repo:
+        # Find related connections (fetch recent host connections, then filter
+        # to those whose start time falls within the correlation window).
+        if self.connection_repo and alert.src_ip:
             try:
-                connections = await self.connection_repo.get_by_ip(
+                connections = await self.connection_repo.get_for_host(
                     alert.src_ip,
-                    limit=10,
-                    since=alert.timestamp - self.correlation_window,
+                    hours=24,
+                    limit=100,
                 )
-                enriched.related_connections = [c for c in connections]
+                window = self.correlation_window
+                enriched.related_connections = [
+                    self._connection_to_dict(c)
+                    for c in connections
+                    if abs(c.start_time - alert.timestamp) <= window
+                ][:10]
             except Exception as e:
                 logger.debug(f"Error fetching related connections: {e}")
 
@@ -257,58 +263,80 @@ class AlertCorrelator:
         if not self.alert_repo:
             return
 
+        from ..storage.repositories import Alert
+
         try:
             alert = enriched.alert
 
-            # Build metadata with enrichment
-            metadata = {
+            # Build raw_data payload with signature + enrichment context
+            raw_data = {
                 "ids_source": alert.source,
                 "signature_id": alert.signature_id,
+                "signature_name": alert.signature_name,
                 "classification": alert.classification,
-                "raw_data": alert.raw_data,
+                "category": alert.raw_data.get("category") if alert.raw_data else None,
+                "priority": alert.priority,
+                "ids_raw": alert.raw_data,
             }
 
             if enriched.src_device_mac:
-                metadata["src_device"] = {
+                raw_data["src_device"] = {
                     "mac": enriched.src_device_mac,
                     "vendor": enriched.src_device_vendor,
                     "label": enriched.src_device_label,
                 }
 
             if enriched.dst_device_mac:
-                metadata["dst_device"] = {
+                raw_data["dst_device"] = {
                     "mac": enriched.dst_device_mac,
                     "vendor": enriched.dst_device_vendor,
                     "label": enriched.dst_device_label,
                 }
 
             if enriched.related_alerts:
-                metadata["related_alert_count"] = len(enriched.related_alerts)
+                raw_data["related_alert_count"] = len(enriched.related_alerts)
 
-            await self.alert_repo.create(
+            record = Alert(
                 alert_type=f"ids_{alert.source}",
-                severity=self._priority_to_severity(alert.priority),
                 title=alert.signature_name,
-                description=f"IDS alert from {alert.source}: {alert.signature_name}",
+                timestamp=alert.timestamp,
+                severity=self._priority_to_severity(alert.priority),
                 src_ip=alert.src_ip,
                 dst_ip=alert.dst_ip,
                 src_port=alert.src_port,
                 dst_port=alert.dst_port,
                 protocol=alert.protocol,
-                metadata=metadata,
+                description=f"IDS alert from {alert.source}: {alert.signature_name}",
+                raw_data=raw_data,
             )
+            await self.alert_repo.create(record)
         except Exception as e:
             logger.error(f"Failed to persist IDS alert: {e}")
 
-    def _priority_to_severity(self, priority: int) -> str:
-        """Convert IDS priority (1-4) to severity string."""
-        if priority == 1:
-            return "critical"
-        elif priority == 2:
-            return "high"
-        elif priority == 3:
-            return "medium"
-        return "low"
+    def _priority_to_severity(self, priority: int) -> int:
+        """Convert IDS priority (1=most severe) to Alert severity int (4=critical).
+
+        Suricata/Snort priority 1 is the most severe, so it maps to the highest
+        severity (4); priority 4 and above map to the lowest (1).
+        """
+        mapping = {1: 4, 2: 3, 3: 2}
+        return mapping.get(priority, 1)
+
+    @staticmethod
+    def _connection_to_dict(conn) -> dict:
+        """Serialize a Connection dataclass for enrichment output."""
+        return {
+            "src_ip": conn.src_ip,
+            "dst_ip": conn.dst_ip,
+            "src_port": conn.src_port,
+            "dst_port": conn.dst_port,
+            "protocol": conn.protocol,
+            "bytes_sent": conn.bytes_sent,
+            "bytes_recv": conn.bytes_recv,
+            "packet_count": conn.packet_count,
+            "start_time": conn.start_time,
+            "end_time": conn.end_time,
+        }
 
     def _is_internal(self, ip: str) -> bool:
         """Check if an IP is in internal networks."""
@@ -342,20 +370,21 @@ class AlertCorrelator:
             return
 
         try:
-            devices = await self.device_repo.list_all()
+            devices = await self.device_repo.get_all(limit=10000)
             new_cache: dict[str, dict] = {}
 
             for device in devices:
-                # Get IPs for this device
-                ips = device.get("ips", [])
                 device_info = {
-                    "mac": device.get("mac"),
-                    "vendor": device.get("vendor"),
-                    "label": device.get("label"),
+                    "mac": device.mac,
+                    "vendor": device.vendor,
+                    "label": device.user_label,
                 }
 
-                for ip in ips:
-                    new_cache[ip] = device_info
+                # device.ips is a list of {"ip", "first_seen", "last_seen"} dicts
+                for ip_info in device.ips:
+                    ip = ip_info.get("ip") if isinstance(ip_info, dict) else ip_info
+                    if ip:
+                        new_cache[ip] = device_info
 
             self._ip_device_cache = new_cache
             logger.debug(f"Refreshed IP cache with {len(new_cache)} entries")

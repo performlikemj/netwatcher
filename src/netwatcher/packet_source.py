@@ -4,7 +4,7 @@ import logging
 import threading
 from typing import Callable, Iterable, Optional
 
-from .analytics import PacketEvent
+from .analytics import DNSQueryInfo, PacketEvent
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +114,7 @@ def packet_to_event(pkt) -> Optional[PacketEvent]:
             src_port, dst_port = layer.sport, layer.dport
             proto = "UDP"
 
-        return PacketEvent(
+        event = PacketEvent(
             timestamp=ts,
             src_ip=src_ip,
             dst_ip=dst_ip,
@@ -125,6 +125,55 @@ def packet_to_event(pkt) -> Optional[PacketEvent]:
             src_mac=src_mac,
             dst_mac=dst_mac,
         )
+
+        dns_query = _extract_dns_query(pkt, ts, src_ip)
+        if dns_query:
+            event.dns_query = dns_query
+
+        return event
     except Exception:  # pragma: no cover - defensive
         logger.exception("Failed to convert packet")
         return None
+
+
+def _extract_dns_query(pkt, ts: float, src_ip: str) -> Optional[DNSQueryInfo]:
+    """Extract a DNS question (qr==0) from a scapy packet, if present."""
+    try:
+        if "DNS" not in pkt:
+            return None
+        dns = pkt["DNS"]
+        # qr == 0 means query (not response)
+        if getattr(dns, "qr", None) != 0:
+            return None
+        question = getattr(dns, "qd", None)
+        if question is None:
+            return None
+
+        qname = getattr(question, "qname", b"")
+        if isinstance(qname, bytes):
+            qname = qname.decode("utf-8", "replace")
+        qname = qname.rstrip(".")
+        if not qname:
+            return None
+
+        qtype = getattr(question, "qtype", None)
+        query_type = _dns_qtype_name(qtype)
+
+        return DNSQueryInfo(
+            timestamp=ts,
+            src_ip=src_ip,
+            query_name=qname,
+            query_type=query_type,
+        )
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+def _dns_qtype_name(qtype) -> str:
+    """Map a numeric DNS qtype to its mnemonic, falling back to the raw value."""
+    try:
+        from scapy.layers.dns import dnsqtypes
+
+        return dnsqtypes.get(int(qtype), str(qtype))
+    except Exception:  # pragma: no cover - defensive
+        return str(qtype)

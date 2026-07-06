@@ -1,7 +1,7 @@
 """Database schema migrations for netwatcher."""
 
 # Current schema version - increment when adding new migrations
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Migration scripts keyed by version number
 # Each migration should be idempotent and include all DDL for that version
@@ -142,5 +142,19 @@ MIGRATIONS: dict[int, str] = {
     );
     CREATE INDEX IF NOT EXISTS idx_rules_type ON rules(rule_type);
     CREATE INDEX IF NOT EXISTS idx_rules_enabled ON rules(enabled);
-    """
+    """,
+    2: """
+    -- AI-generated security reports
+    CREATE TABLE IF NOT EXISTS reports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        report_uuid TEXT UNIQUE NOT NULL,
+        period_start REAL,
+        period_end REAL,
+        generated_at REAL,
+        model TEXT,
+        summary_markdown TEXT,
+        digest_json TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_reports_generated_at ON reports(generated_at);
+    """,
 }

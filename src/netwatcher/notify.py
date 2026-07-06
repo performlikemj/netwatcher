@@ -46,6 +46,14 @@ class Notifier:
             return f"Port scan: {src}{mac_vendor} hit {alert.get('unique_ports')} ports in {alert.get('window_seconds')}s"
         if alert.get("type") == "bytes_spike":
             return f"Bytes spike: {src}{mac_vendor} sent {int(alert.get('max_packet',0))}B (thr {int(alert.get('threshold',0))}B)"
+        # Generic rendering for detector/rule alerts carrying title/description.
+        title = alert.get("title")
+        if title:
+            description = alert.get("description")
+            body = f"{title}{mac_vendor}"
+            if description:
+                body += f" — {description}"
+            return body
         return f"Alert: {src}{mac_vendor} {alert}"
 
     async def notify(self, alerts: Iterable[Alert], devices: Devices | None = None) -> None:
@@ -60,3 +68,9 @@ class Notifier:
         if messages:
             body = "\n".join(messages)
             await asyncio.to_thread(self._apprise.notify, title="Netwatcher alert", body=body)
+
+    async def send_text(self, title: str, body: str) -> None:
+        """Send a free-form notification, bypassing alert dedupe/cooldown."""
+        if not self.targets:
+            return
+        await asyncio.to_thread(self._apprise.notify, title=title, body=body)

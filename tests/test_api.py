@@ -180,6 +180,143 @@ class TestAlertEndpoints:
         assert alert.notes == "Investigated - false positive"
 
 
+class TestAlertContextEndpoint:
+    @pytest.fixture
+    def client_with_repos(self, temp_db, event_loop):
+        """Create test client with all repositories needed for context."""
+        import netwatcher.api as api_module
+        from netwatcher.api import app
+        from netwatcher.storage.database import Database
+        from netwatcher.storage.repositories import (
+            AlertRepository, DeviceRepository, ConnectionRepository, DNSRepository,
+        )
+
+        db = Database(temp_db)
+        event_loop.run_until_complete(db.initialize())
+
+        api_module.db = db
+        api_module.alert_repo = AlertRepository(db)
+        api_module.device_repo = DeviceRepository(db)
+        api_module.connection_repo = ConnectionRepository(db)
+        api_module.dns_repo = DNSRepository(db)
+
+        client = TestClient(app)
+        yield client, api_module
+
+        event_loop.run_until_complete(db.close())
+        api_module.db = None
+        api_module.alert_repo = None
+        api_module.device_repo = None
+        api_module.connection_repo = None
+        api_module.dns_repo = None
+
+    def test_context_shape_and_filtering(self, client_with_repos, event_loop):
+        from netwatcher.storage.repositories import (
+            Alert, Connection, DNSQuery, Device,
+        )
+        client, api_module = client_with_repos
+
+        anchor_ts = time.time() - 3600  # anchor an hour ago
+        window = 15 * 60
+
+        async def setup_data():
+            # Anchor alert
+            anchor_uuid = await api_module.alert_repo.create(Alert(
+                alert_type="port_scan", title="Anchor scan", severity=4,
+                src_ip="192.168.1.50", dst_ip="10.0.0.9", timestamp=anchor_ts,
+            ))
+            # Device for src
+            device_id = await api_module.device_repo.upsert(
+                Device(mac="AA:BB:CC:DD:EE:01", vendor="Apple")
+            )
+            await api_module.device_repo.add_ip(device_id, "192.168.1.50", anchor_ts)
+
+            # In-window connection + out-of-window connection
+            await api_module.connection_repo.record(Connection(
+                src_ip="192.168.1.50", dst_ip="8.8.8.8", dst_port=443, protocol="tcp",
+                bytes_sent=1000, packet_count=10, start_time=anchor_ts + 60,
+            ))
+            await api_module.connection_repo.record(Connection(
+                src_ip="192.168.1.50", dst_ip="9.9.9.9", dst_port=80, protocol="tcp",
+                bytes_sent=1, packet_count=1, start_time=anchor_ts - 4 * window,
+            ))
+
+            # In-window DNS + out-of-window DNS
+            await api_module.dns_repo.record(DNSQuery(
+                src_ip="192.168.1.50", query_name="in.example.com", timestamp=anchor_ts + 30,
+            ))
+            await api_module.dns_repo.record(DNSQuery(
+                src_ip="192.168.1.50", query_name="out.example.com", timestamp=anchor_ts - 4 * window,
+            ))
+
+            # Sibling alert in-window + out-of-window
+            await api_module.alert_repo.create(Alert(
+                alert_type="bytes_spike", title="Sibling", severity=2,
+                src_ip="192.168.1.50", timestamp=anchor_ts + 120,
+            ))
+            await api_module.alert_repo.create(Alert(
+                alert_type="bytes_spike", title="Far sibling", severity=2,
+                src_ip="192.168.1.50", timestamp=anchor_ts - 4 * window,
+            ))
+            return anchor_uuid
+
+        anchor_uuid = event_loop.run_until_complete(setup_data())
+
+        resp = client.get(f"/api/alerts/{anchor_uuid}/context?window_minutes=15")
+        assert resp.status_code == 200
+        data = resp.json()
+
+        # Exact top-level keys
+        assert set(data.keys()) == {
+            "alert", "device", "dst_device", "window_minutes",
+            "related_connections", "related_dns", "related_alerts", "traffic",
+        }
+        assert data["window_minutes"] == 15
+
+        # Anchor alert carries device_info
+        assert data["alert"]["alert_uuid"] == anchor_uuid
+        assert data["alert"]["device_info"]["mac"] == "AA:BB:CC:DD:EE:01"
+
+        # Device shape
+        assert data["device"]["mac"] == "AA:BB:CC:DD:EE:01"
+        assert set(data["device"].keys()) == {
+            "mac", "vendor", "label", "is_known", "first_seen", "last_seen",
+        }
+
+        # Filtering: only in-window items
+        assert len(data["related_connections"]) == 1
+        assert data["related_connections"][0]["dst_ip"] == "8.8.8.8"
+        assert set(data["related_connections"][0].keys()) == {
+            "start_time", "src_ip", "dst_ip", "src_port", "dst_port",
+            "protocol", "bytes_sent", "packet_count",
+        }
+
+        assert len(data["related_dns"]) == 1
+        assert data["related_dns"][0]["query_name"] == "in.example.com"
+        assert set(data["related_dns"][0].keys()) == {
+            "timestamp", "query_name", "query_type", "response_ip",
+            "is_anomalous", "anomaly_reason",
+        }
+
+        # Sibling alert in-window, anchor excluded
+        assert len(data["related_alerts"]) == 1
+        assert data["related_alerts"][0]["title"] == "Sibling"
+        assert set(data["related_alerts"][0].keys()) == {
+            "alert_uuid", "timestamp", "alert_type", "severity", "title",
+            "src_ip", "dst_ip", "acknowledged", "suppressed",
+        }
+
+        # Traffic block present with mapped keys
+        assert set(data["traffic"].keys()) == {
+            "bytes_in", "bytes_out", "packets", "unique_peers",
+        }
+
+    def test_context_unknown_uuid_404(self, client_with_repos):
+        client, _ = client_with_repos
+        resp = client.get("/api/alerts/nonexistent/context")
+        assert resp.status_code == 404
+
+
 class TestDeviceEndpoints:
     @pytest.fixture
     def client_with_db(self, temp_db, event_loop):

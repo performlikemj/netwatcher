@@ -297,14 +297,17 @@ class TestAlertCorrelator:
         assert correlator._is_internal("172.16.0.1") is False  # Not in our list
 
     def test_priority_to_severity(self):
-        """Test priority to severity conversion."""
+        """Test IDS priority to Alert severity int conversion.
+
+        Priority 1 is most severe (maps to severity 4); priority 4+ maps to 1.
+        """
         correlator = AlertCorrelator()
 
-        assert correlator._priority_to_severity(1) == "critical"
-        assert correlator._priority_to_severity(2) == "high"
-        assert correlator._priority_to_severity(3) == "medium"
-        assert correlator._priority_to_severity(4) == "low"
-        assert correlator._priority_to_severity(5) == "low"
+        assert correlator._priority_to_severity(1) == 4
+        assert correlator._priority_to_severity(2) == 3
+        assert correlator._priority_to_severity(3) == 2
+        assert correlator._priority_to_severity(4) == 1
+        assert correlator._priority_to_severity(5) == 1
 
     def test_get_stats(self):
         """Test getting correlator statistics."""
@@ -436,3 +439,184 @@ class TestCreateCorrelatorFromConfig:
         correlator = event_loop.run_until_complete(run_test())
         assert len(correlator._sources) == 1
         assert correlator._sources[0].name == "snort_fast"
+
+
+class TestApiIdsWiring:
+    """Tests for the api.py startup glue that builds/wires the correlator."""
+
+    def test_build_ids_config_reflects_settings(self):
+        import netwatcher.api as api
+
+        cfg = api._build_ids_config()["ids"]
+        assert cfg["enabled"] == api.settings.ids_enabled
+        assert cfg["source"] == api.settings.ids_source
+        assert cfg["suricata"]["eve_path"] == api.settings.ids_suricata_eve_path
+        assert cfg["snort"]["spool_dir"] == api.settings.ids_snort_spool_dir
+        assert cfg["snort"]["prefix"] == api.settings.ids_snort_prefix
+        assert cfg["snort"]["alert_file"] == api.settings.ids_snort_alert_file
+        assert cfg["correlation_window"] == api.settings.ids_correlation_window
+        assert cfg["min_priority"] == api.settings.ids_min_priority
+
+    def test_config_builds_suricata_source(self, event_loop):
+        import netwatcher.api as api
+        from netwatcher.ids.correlator import create_correlator_from_config
+
+        config = {
+            "ids": {
+                "enabled": True,
+                "source": "suricata_eve",
+                "suricata": {"eve_path": "/tmp/eve.json"},
+                "min_priority": 2,
+                "correlation_window": 7.0,
+            }
+        }
+
+        async def run_test():
+            return await create_correlator_from_config(config)
+
+        correlator = event_loop.run_until_complete(run_test())
+        assert len(correlator._sources) == 1
+        assert correlator._sources[0].name == "suricata_eve"
+        assert correlator.correlation_window == 7.0
+
+
+class TestCorrelatorRealRepositories:
+    """Regression tests wiring the correlator to the REAL repositories.
+
+    These would have caught the API drift the mock-based tests missed:
+    AlertRepository.create takes a single Alert dataclass (int severity,
+    raw_data JSON), ConnectionRepository exposes get_for_host, and
+    DeviceRepository.get_all returns Device dataclasses.
+    """
+
+    def _make_repos(self, temp_db_path, event_loop):
+        from netwatcher.storage.database import Database
+        from netwatcher.storage.repositories import (
+            AlertRepository,
+            DeviceRepository,
+            ConnectionRepository,
+        )
+
+        db = Database(temp_db_path)
+        event_loop.run_until_complete(db.initialize())
+        return (
+            db,
+            AlertRepository(db),
+            DeviceRepository(db),
+            ConnectionRepository(db),
+        )
+
+    def test_handle_alert_persists_row(self, temp_db_path, event_loop):
+        """An IDS alert run through the correlator lands in the alerts table."""
+        db, alert_repo, device_repo, conn_repo = self._make_repos(temp_db_path, event_loop)
+        correlator = AlertCorrelator(
+            alert_repo=alert_repo,
+            device_repo=device_repo,
+            connection_repo=conn_repo,
+        )
+        correlator._running = True
+
+        async def run_test():
+            alert = IDSAlert(
+                timestamp=time.time(),
+                signature_id=2000001,
+                signature_name="ET MALWARE Test Signature",
+                src_ip="192.168.1.100",
+                dst_ip="1.2.3.4",
+                src_port=54321,
+                dst_port=443,
+                protocol="tcp",
+                source="suricata",
+                priority=1,
+                classification="trojan-activity",
+                raw_data={"category": "A Network Trojan was detected"},
+            )
+            await correlator._handle_alert(alert)
+            return await alert_repo.search(alert_type="ids_suricata")
+
+        rows = event_loop.run_until_complete(run_test())
+        event_loop.run_until_complete(db.close())
+
+        assert len(rows) == 1
+        row = rows[0]
+        # Priority 1 (most severe) maps to severity int 4.
+        assert row.severity == 4
+        assert row.alert_type == "ids_suricata"
+        assert row.src_ip == "192.168.1.100"
+        assert row.dst_ip == "1.2.3.4"
+        assert row.protocol == "tcp"
+        # Enrichment context is stored in raw_data (JSON column), not "metadata".
+        assert row.raw_data["signature_id"] == 2000001
+        assert row.raw_data["signature_name"] == "ET MALWARE Test Signature"
+        assert row.raw_data["classification"] == "trojan-activity"
+        assert row.raw_data["category"] == "A Network Trojan was detected"
+
+    def test_refresh_ip_cache_real_device_repo(self, temp_db_path, event_loop):
+        """Cache refresh reads Device dataclasses and their IP list."""
+        db, alert_repo, device_repo, conn_repo = self._make_repos(temp_db_path, event_loop)
+        correlator = AlertCorrelator(device_repo=device_repo)
+
+        async def run_test():
+            from netwatcher.storage.repositories import Device
+
+            device_id = await device_repo.upsert(Device(
+                mac="AA:BB:CC:DD:EE:FF",
+                vendor="Apple",
+                user_label="iPhone",
+            ))
+            await device_repo.add_ip(device_id, "192.168.1.10", time.time())
+            await correlator._refresh_ip_cache()
+
+        event_loop.run_until_complete(run_test())
+        event_loop.run_until_complete(db.close())
+
+        assert "192.168.1.10" in correlator._ip_device_cache
+        entry = correlator._ip_device_cache["192.168.1.10"]
+        assert entry["mac"] == "AA:BB:CC:DD:EE:FF"
+        assert entry["vendor"] == "Apple"
+        assert entry["label"] == "iPhone"
+
+    def test_enrich_pulls_related_connections(self, temp_db_path, event_loop):
+        """Enrichment fetches host connections and filters by the window."""
+        db, alert_repo, device_repo, conn_repo = self._make_repos(temp_db_path, event_loop)
+        correlator = AlertCorrelator(connection_repo=conn_repo, correlation_window=5.0)
+        now = time.time()
+
+        async def run_test():
+            from netwatcher.storage.repositories import Connection
+
+            # In-window connection should be included.
+            await conn_repo.record(Connection(
+                src_ip="192.168.1.100",
+                dst_ip="1.2.3.4",
+                protocol="tcp",
+                start_time=now,
+                dst_port=443,
+                bytes_sent=500,
+                packet_count=3,
+            ))
+            # Out-of-window connection (1 hour earlier) should be excluded.
+            await conn_repo.record(Connection(
+                src_ip="192.168.1.100",
+                dst_ip="5.6.7.8",
+                protocol="tcp",
+                start_time=now - 3600,
+                dst_port=80,
+                bytes_sent=100,
+                packet_count=1,
+            ))
+            alert = IDSAlert(
+                timestamp=now,
+                signature_id=1,
+                signature_name="Test",
+                src_ip="192.168.1.100",
+                dst_ip="1.2.3.4",
+                source="suricata",
+            )
+            return await correlator._enrich_alert(alert)
+
+        enriched = event_loop.run_until_complete(run_test())
+        event_loop.run_until_complete(db.close())
+
+        assert len(enriched.related_connections) == 1
+        assert enriched.related_connections[0]["dst_ip"] == "1.2.3.4"

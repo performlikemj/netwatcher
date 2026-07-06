@@ -1,0 +1,53 @@
+# Example netwatcher rules file.
+#
+# Drop files like this into the rules directory (NETWATCH_RULES_DIR, default
+# ~/.netwatcher/rules). They are loaded on startup and hot-reloaded on change.
+#
+# Three rule types are supported:
+#   detection   - raise a custom alert when every condition matches an event
+#   whitelist   - skip detection entirely for matching events
+#   suppression - drop alerts of a given type/source before persist + notify
+#
+# Supported operators: eq, ne, gt, lt, gte, lte, in, not_in, in_network,
+# not_in_network, between, not_between, matches (regex), contains,
+# starts_with, ends_with.
+
+rules:
+  # Whitelist: never alert on traffic to the local DNS resolver.
+  - id: whitelist_local_resolver
+    name: "Trust local DNS resolver"
+    type: whitelist
+    conditions:
+      - field: dst_ip
+        operator: eq
+        value: "192.168.1.1"
+
+  # Suppression: mute noisy new-peer alerts from the monitoring host.
+  - id: suppress_monitor_new_peer
+    name: "Suppress new-peer alerts from monitoring host"
+    type: suppression
+    alert_type: new_external_peer
+    conditions:
+      - field: src_ip
+        operator: eq
+        value: "192.168.1.50"
+
+  # Detection: flag any host reaching out to SSH on an external network.
+  - id: detect_external_ssh
+    name: "Outbound SSH to external network"
+    type: detection
+    severity: high
+    conditions:
+      - field: dst_port
+        operator: eq
+        value: 22
+      - field: dst_ip
+        operator: not_in_network
+        value: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    actions: [notify, log]
+
+# Named lists can be referenced from a condition value as "@list:<name>".
+lists:
+  trusted_ips:
+    - "8.8.8.8"
+    - "1.1.1.1"

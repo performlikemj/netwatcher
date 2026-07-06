@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass
@@ -21,6 +22,35 @@ class Settings:
     db_path: str
     retention_alerts_days: int
     retention_traffic_days: int
+    # Detection stack
+    detectors_enabled: bool
+    rules_dir: str
+    rules_enabled: bool
+    # AI reports
+    ai_helper_path: str
+    ai_timeout: int
+    ai_model_label: str
+    report_schedule: str
+    # IDS integration
+    ids_enabled: bool
+    ids_source: str
+    ids_suricata_eve_path: str
+    ids_snort_spool_dir: str
+    ids_snort_prefix: str
+    ids_snort_alert_file: str
+    ids_correlation_window: float
+    ids_min_priority: int
+
+
+def _default_ai_helper_path() -> str:
+    """Repo-relative path to the on-device report helper binary."""
+    return str(Path(__file__).resolve().parents[2] / "native" / "bin" / "nw-ai-report")
+
+
+def _parse_bool(value: str, default: bool = True) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in ("true", "1", "yes", "on")
 
 
 def load_settings() -> Settings:
@@ -39,4 +69,22 @@ def load_settings() -> Settings:
         db_path=os.getenv("NETWATCH_DB_PATH", "~/.netwatcher/netwatcher.db"),
         retention_alerts_days=int(os.getenv("NETWATCH_RETENTION_ALERTS_DAYS", "90")),
         retention_traffic_days=int(os.getenv("NETWATCH_RETENTION_TRAFFIC_DAYS", "7")),
+        # Detection stack
+        detectors_enabled=_parse_bool(os.getenv("NETWATCH_DETECTORS_ENABLED"), True),
+        rules_dir=os.path.expanduser(os.getenv("NETWATCH_RULES_DIR", "~/.netwatcher/rules")),
+        rules_enabled=_parse_bool(os.getenv("NETWATCH_RULES_ENABLED"), True),
+        # AI reports
+        ai_helper_path=os.getenv("NETWATCH_AI_HELPER_PATH", _default_ai_helper_path()),
+        ai_timeout=int(os.getenv("NETWATCH_AI_TIMEOUT", "120")),
+        ai_model_label=os.getenv("NETWATCH_AI_MODEL", "apple-foundation-on-device"),
+        report_schedule=os.getenv("NETWATCH_REPORT_SCHEDULE", "daily@08:00"),
+        # IDS integration
+        ids_enabled=_parse_bool(os.getenv("NETWATCH_IDS_ENABLED"), False),
+        ids_source=os.getenv("NETWATCH_IDS_SOURCE", "suricata_eve"),
+        ids_suricata_eve_path=os.getenv("NETWATCH_IDS_SURICATA_EVE", "/var/log/suricata/eve.json"),
+        ids_snort_spool_dir=os.getenv("NETWATCH_IDS_SNORT_SPOOL_DIR", "/var/log/snort"),
+        ids_snort_prefix=os.getenv("NETWATCH_IDS_SNORT_PREFIX", "unified2.alert"),
+        ids_snort_alert_file=os.getenv("NETWATCH_IDS_SNORT_ALERT_FILE", "/var/log/snort/alert"),
+        ids_correlation_window=float(os.getenv("NETWATCH_IDS_CORRELATION_WINDOW", "5.0")),
+        ids_min_priority=int(os.getenv("NETWATCH_IDS_MIN_PRIORITY", "3")),
     )

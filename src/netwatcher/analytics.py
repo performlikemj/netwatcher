@@ -9,6 +9,16 @@ from typing import Deque, Dict, List, Optional, Set
 
 
 @dataclass
+class DNSQueryInfo:
+    """DNS question extracted from a packet (qr==0)."""
+    timestamp: float
+    src_ip: str
+    query_name: str
+    query_type: str
+    response_ip: Optional[str] = None
+
+
+@dataclass
 class PacketEvent:
     timestamp: float
     src_ip: str
@@ -19,6 +29,7 @@ class PacketEvent:
     length: int
     src_mac: Optional[str] = None
     dst_mac: Optional[str] = None
+    dns_query: "DNSQueryInfo | None" = None
 
 
 class TrafficAnalyzer:

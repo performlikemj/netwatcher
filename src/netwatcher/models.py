@@ -223,6 +223,13 @@ class StatsResponse(BaseModel):
     top_talker_bytes: int = 0
 
 
+# ============ Report Models ============
+
+class ReportGenerateRequest(BaseModel):
+    """Request to generate an AI security report."""
+    hours: int = Field(24, ge=1, le=168)
+
+
 # ============ IP Enrichment Models ============
 
 class IPEnrichmentResponse(BaseModel):
