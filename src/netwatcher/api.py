@@ -25,6 +25,7 @@ from .flows import FlowAggregator
 from .ids.correlator import AlertCorrelator, create_correlator_from_config
 from .packet_source import BasePacketSource, ScapyPacketSource
 from .device_registry import DeviceRegistry
+from . import network_identity
 from .notify import Notifier
 from .rules.engine import RuleEngine
 from .storage import (
@@ -38,6 +39,7 @@ from .storage import (
     DNSQuery,
     DNSRepository,
     ReportRepository,
+    SettingsRepository,
     TrafficRepository,
     TrafficSummary,
 )
@@ -112,6 +114,36 @@ traffic_repo: TrafficRepository | None = None
 connection_repo: ConnectionRepository | None = None
 dns_repo: DNSRepository | None = None
 report_repo: ReportRepository | None = None
+settings_repo: SettingsRepository | None = None
+
+# Home-network guard. The guard pauses capture when the laptop leaves the home
+# network so foreign traffic never pollutes baselines/devices. Identity is a
+# hybrid of the default gateway's IP (primary) and MAC (strengthens when
+# readable) -- see network_identity and _guard_decision. See _network_guard_loop.
+HOME_GATEWAY_MAC_KEY = "home_gateway_mac"
+HOME_GATEWAY_IP_KEY = "home_gateway_ip"
+# A single cold-cache / transient reading should not flap the guard. Require this
+# many consecutive away/offline readings before pausing; resuming is immediate.
+GUARD_DEBOUNCE_READINGS = 2
+# States in which monitoring runs; the rest ("away", "offline") pause it.
+_MONITOR_STATES = ("home", "unguarded")
+_guard_pending_count: int = 0
+guard_task: asyncio.Task | None = None
+# Belt-and-suspenders kill switch checked at the top of _handle: even if the
+# sniffer is somehow still delivering packets, nothing is processed while paused.
+monitoring_paused: bool = False
+# Whether the sniffer is currently capturing; the guard reconciles this against
+# the desired state so stop()/start() only happen on real transitions.
+_capture_running: bool = False
+network_status: dict = {
+    "state": "unguarded",   # unguarded | home | away | offline
+    "monitoring": True,
+    "current_gateway_ip": None,
+    "current_gateway_mac": None,
+    "matched_by": None,     # mac | ip | None
+    "home_gateway_mac_set": False,  # True when any home network is configured
+    "source": "none",       # env | db | none
+}
 
 # AI report generation (initialized on startup)
 report_generator: ReportGenerator | None = None
@@ -135,7 +167,8 @@ app.mount(
 async def startup_event():
     global packet_source, alert_task, persist_task, cleanup_task, report_task, rule_engine
     global db, alert_repo, device_repo, traffic_repo, connection_repo, dns_repo, report_repo
-    global report_generator, correlator
+    global report_generator, correlator, settings_repo, guard_task
+    global monitoring_paused, _capture_running
 
     # Initialize database
     db = Database(settings.db_path)
@@ -146,6 +179,7 @@ async def startup_event():
     connection_repo = ConnectionRepository(db)
     dns_repo = DNSRepository(db)
     report_repo = ReportRepository(db)
+    settings_repo = SettingsRepository(db)
     logger.info("Storage initialized")
 
     # Initialize the AI report generator
@@ -173,8 +207,20 @@ async def startup_event():
             logger.exception("Failed to initialize rule engine")
             rule_engine = None
 
-    # Start packet capture
+    # Start packet capture. If a home network is configured, begin paused so an
+    # away-from-home boot never captures foreign traffic before the guard's
+    # first check runs; the immediate _network_guard_check() below reconciles
+    # this to the real state within one cycle.
     packet_source = ScapyPacketSource(iface=settings.iface, bpf_filter=settings.bpf_filter)
+    home_ip, home_mac, _source = await _effective_home()
+    guard_configured = bool(home_ip or home_mac)
+    monitoring_paused = guard_configured
+    if guard_configured:
+        # Seed the effective state as paused so the debounce keeps an away-boot
+        # paused (a pause reading while already paused is adopted immediately),
+        # while the first "home" reading still resumes without delay.
+        network_status["state"] = "offline"
+        network_status["monitoring"] = False
     try:
         packet_source.start(_handle)
     except PermissionError as exc:  # pragma: no cover - depends on runtime perms
@@ -183,6 +229,7 @@ async def startup_event():
     except Exception:
         logger.exception("Failed to start packet source")
         raise
+    _capture_running = True
 
     # Start IDS correlator (enriches Suricata/Snort alerts and persists them)
     if settings.ids_enabled:
@@ -198,6 +245,14 @@ async def startup_event():
         except Exception:
             logger.exception("Failed to start IDS correlator")
             correlator = None
+
+    # Home-network guard: run the first check immediately (so an away-boot is
+    # paused right away), then poll on an interval.
+    try:
+        await _network_guard_check()
+    except Exception:
+        logger.exception("Initial network guard check failed")
+    guard_task = asyncio.create_task(_network_guard_loop())
 
     # Start background tasks
     alert_task = asyncio.create_task(_alert_loop())
@@ -215,7 +270,7 @@ async def shutdown_event():
         await correlator.stop()
     if rule_engine:
         rule_engine.stop_hot_reload()
-    for task in [alert_task, persist_task, cleanup_task, report_task]:
+    for task in [alert_task, persist_task, cleanup_task, report_task, guard_task]:
         if task:
             task.cancel()
             try:
@@ -267,6 +322,10 @@ async def _ids_alert_callback(alert) -> None:
 
 def _handle(ev) -> None:
     """Process a captured packet event on the sniffer thread."""
+    if monitoring_paused:
+        # Away from the home network: drop everything so foreign traffic never
+        # touches the analyzer, registry, detectors, or storage.
+        return
     analyzer.observe(ev)
     registry.observe(ev)
     flow_aggregator.observe(ev)
@@ -287,6 +346,164 @@ def _run_detectors(ev) -> None:
             _detector_alert_q.extend(dns_detector.observe(ev))
     except Exception:  # pragma: no cover - defensive
         logger.exception("Detector processing failed")
+
+
+# ============ Home-network guard ============
+
+def _guard_decision(
+    home_ip: str | None,
+    home_mac: str | None,
+    current_ip: str | None,
+    current_mac: str | None,
+) -> tuple[str, str | None]:
+    """Pure mapping from the hybrid fingerprint to ``(state, matched_by)``.
+
+    matched_by is "mac", "ip", or None (indicating which signal decided).
+
+    - No home configured (neither IP nor MAC) -> "unguarded".
+    - No current gateway IP (offline)         -> "offline".
+    - MAC readable on both sides -> the MAC decides (home if equal, else away).
+    - Otherwise the gateway IP decides (home if equal, else away).
+
+    The MAC strengthens the verdict but never gates it: when it can't be read we
+    fall back to the IP rather than pausing. See the module docstring in
+    network_identity for the data-pollution-vs-false-pause trade-off.
+    """
+    if not home_ip and not home_mac:
+        return "unguarded", None
+    if current_ip is None:
+        return "offline", None
+    if current_mac and home_mac:
+        return ("home" if current_mac == home_mac else "away", "mac")
+    return ("home" if current_ip == home_ip else "away", "ip")
+
+
+def _debounce_state(
+    prev_effective: str,
+    raw: str,
+    pending_count: int,
+    threshold: int = GUARD_DEBOUNCE_READINGS,
+) -> tuple[str, int]:
+    """Debounce raw guard readings into an effective state.
+
+    Pure function of (previous effective state, this reading, consecutive-pause
+    counter). Returns ``(effective_state, new_pending_count)``.
+
+    - A monitoring reading ("home"/"unguarded") takes effect immediately and
+      resets the counter (resuming is never delayed).
+    - A pause reading ("away"/"offline") while already paused is adopted as-is.
+    - A pause reading while monitoring only pauses after ``threshold``
+      consecutive such readings, so a single cold-cache/transient miss (which
+      surfaces as "offline") does not flap monitoring off.
+    """
+    if raw in _MONITOR_STATES:
+        return raw, 0
+    if prev_effective not in _MONITOR_STATES:
+        # Already paused: adopt the (possibly changed) pause reading.
+        return raw, 0
+    pending_count += 1
+    if pending_count >= threshold:
+        return raw, 0
+    return prev_effective, pending_count
+
+
+async def _effective_home() -> tuple[str | None, str | None, str]:
+    """Resolve the effective home fingerprint and its source.
+
+    Returns ``(home_ip, home_mac, source)``. Env vars
+    (NETWATCH_HOME_GATEWAY_IP / _MAC) win over the DB values. ``source`` is
+    "env" when any env override is set, else "db" when any DB value is present,
+    else "none".
+    """
+    env_ip = settings.home_gateway_ip or None
+    env_mac = settings.home_gateway_mac or None
+    if env_ip or env_mac:
+        return env_ip, env_mac, "env"
+
+    db_ip = db_mac = None
+    if settings_repo is not None:
+        try:
+            db_ip = await settings_repo.get(HOME_GATEWAY_IP_KEY)
+            db_mac = await settings_repo.get(HOME_GATEWAY_MAC_KEY)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("Failed to read home gateway settings")
+            db_ip = db_mac = None
+    if db_ip or db_mac:
+        return db_ip, db_mac, "db"
+    return None, None, "none"
+
+
+def _pause_capture() -> None:
+    """Stop the sniffer (best effort)."""
+    if packet_source is not None:
+        try:
+            packet_source.stop()
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("Failed to stop packet source for guard pause")
+
+
+def _resume_capture() -> None:
+    """(Re)start the sniffer (best effort).
+
+    ScapyPacketSource.start() builds a fresh AsyncSniffer each call, so a
+    stop()/start() cycle is safe to repeat.
+    """
+    if packet_source is not None:
+        try:
+            packet_source.start(_handle)
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("Failed to restart packet source for guard resume")
+
+
+async def _network_guard_check() -> None:
+    """Evaluate the current network once and reconcile capture state.
+
+    Updates ``network_status`` and ``monitoring_paused`` every call, and only
+    stops/starts the sniffer on an actual transition.
+    """
+    global monitoring_paused, _capture_running, _guard_pending_count
+
+    home_ip, home_mac, source = await _effective_home()
+    identity = await asyncio.to_thread(network_identity.get_network_identity)
+    current_ip = identity.get("gateway_ip")
+    current_mac = identity.get("gateway_mac")
+    raw, matched_by = _guard_decision(home_ip, home_mac, current_ip, current_mac)
+    prev_state = network_status.get("state", "unguarded")
+    state, _guard_pending_count = _debounce_state(prev_state, raw, _guard_pending_count)
+    should_monitor = state in _MONITOR_STATES
+
+    network_status.update({
+        "state": state,
+        "monitoring": should_monitor,
+        "current_gateway_ip": current_ip,
+        "current_gateway_mac": current_mac,
+        "matched_by": matched_by,
+        "home_gateway_mac_set": bool(home_ip or home_mac),
+        "source": source,
+    })
+
+    monitoring_paused = not should_monitor
+
+    if should_monitor and not _capture_running:
+        _resume_capture()
+        _capture_running = True
+        logger.info("Network guard: state=%s -> monitoring resumed", state)
+    elif not should_monitor and _capture_running:
+        _pause_capture()
+        _capture_running = False
+        logger.info("Network guard: state=%s -> monitoring paused", state)
+    elif prev_state != state:
+        logger.info("Network guard: state=%s (monitoring=%s)", state, should_monitor)
+
+
+async def _network_guard_loop():
+    """Re-evaluate the network every 15s and pause/resume capture on change."""
+    while True:
+        try:
+            await _network_guard_check()
+        except Exception:
+            logger.exception("Network guard loop failed")
+        await asyncio.sleep(15)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -422,7 +639,7 @@ async def _alert_loop():
             # cooldown so an ongoing condition is not re-persisted every tick.
             # (The notify path below still sees every kept alert; the notifier
             # applies its own separate cooldown.)
-            if kept_alerts and alert_repo:
+            if kept_alerts and alert_repo and not monitoring_paused:
                 for alert_data in kept_alerts:
                     if not _should_persist_alert(alert_data):
                         continue
@@ -1553,6 +1770,75 @@ async def get_report(report_uuid: str):
         "summary_markdown": report.summary_markdown,
         "digest": digest,
     }
+
+
+# ============ Network guard endpoints ============
+
+@app.get("/api/network/status")
+async def get_network_status():
+    """Return the current home-network guard state."""
+    return dict(network_status)
+
+
+def _env_home_pinned() -> bool:
+    """True when the home network is pinned by an environment variable."""
+    return bool(settings.home_gateway_ip or settings.home_gateway_mac)
+
+
+_ENV_PINNED_DETAIL = (
+    "Home network is set by the NETWATCH_HOME_GATEWAY_IP / "
+    "NETWATCH_HOME_GATEWAY_MAC environment variable and can't be changed here."
+)
+
+
+@app.post("/api/network/set-home")
+async def set_home_network():
+    """Pin the current network as home so the guard resumes here.
+
+    Reads the current gateway IP (and MAC when available) and stores both. The
+    gateway IP is the primary fingerprint; the MAC is stored only when readable.
+    Returns 409 only when the gateway IP can't be determined (offline), or when
+    the home network is pinned by an environment variable.
+    """
+    if _env_home_pinned():
+        return JSONResponse({"detail": _ENV_PINNED_DETAIL}, status_code=409)
+    if settings_repo is None:
+        return JSONResponse({"detail": "Storage not initialized"}, status_code=503)
+
+    identity = await asyncio.to_thread(network_identity.get_network_identity)
+    gw_ip = identity.get("gateway_ip")
+    gw_mac = identity.get("gateway_mac")
+    if gw_ip is None:
+        return JSONResponse(
+            {"detail": "Couldn't determine the current network's gateway. "
+                       "Connect to your home network and try again."},
+            status_code=409,
+        )
+
+    await settings_repo.set(HOME_GATEWAY_IP_KEY, gw_ip)
+    if gw_mac is not None:
+        await settings_repo.set(HOME_GATEWAY_MAC_KEY, gw_mac)
+    else:
+        # No MAC readable now: drop any stale MAC so a leftover value from a
+        # previous home network can't force a false "away" via the MAC branch.
+        await settings_repo.delete(HOME_GATEWAY_MAC_KEY)
+
+    await _network_guard_check()
+    return dict(network_status)
+
+
+@app.post("/api/network/clear-home")
+async def clear_home_network():
+    """Forget the saved home network; the guard returns to 'unguarded'."""
+    if _env_home_pinned():
+        return JSONResponse({"detail": _ENV_PINNED_DETAIL}, status_code=409)
+    if settings_repo is None:
+        return JSONResponse({"detail": "Storage not initialized"}, status_code=503)
+
+    await settings_repo.delete(HOME_GATEWAY_IP_KEY)
+    await settings_repo.delete(HOME_GATEWAY_MAC_KEY)
+    await _network_guard_check()
+    return dict(network_status)
 
 
 # ============ Helper Functions ============

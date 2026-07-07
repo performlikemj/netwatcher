@@ -12,6 +12,7 @@ from .repositories import (
     DNSRepository,
     Report,
     ReportRepository,
+    SettingsRepository,
     TrafficRepository,
     TrafficSummary,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "DNSRepository",
     "Report",
     "ReportRepository",
+    "SettingsRepository",
     "TrafficRepository",
     "TrafficSummary",
 ]

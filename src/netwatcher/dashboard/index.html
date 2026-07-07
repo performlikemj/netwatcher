@@ -268,6 +268,8 @@
       </div>
       <div class="stat-box">
         <span class="badge">{{ iface }}</span>
+        <span class="pill" id="guard-pill" style="display: none; margin-left: 6px;"></span>
+        <a href="#" id="guard-sethome-link" onclick="setHomeNetwork(); return false;" style="display: none; margin-left: 6px; font-size: 11px; color: var(--accent-2);">Set home network</a>
         <div class="stat-label">Interface</div>
       </div>
     </div>
@@ -283,6 +285,9 @@
   </nav>
 
   <main>
+    <!-- Home-network guard banner (shown on all views when relevant) -->
+    <div id="guard-banner" class="banner" style="display: none;"></div>
+
     <!-- Overview View -->
     <div id="view-overview" class="view active">
       <div class="grid">
@@ -1557,16 +1562,133 @@ function connect() {
   ws.onerror = () => ws.close();
 }
 
+// Home-network guard status
+async function loadNetworkStatus() {
+  try {
+    const res = await fetch('/api/network/status');
+    if (!res.ok) return;
+    renderNetworkStatus(await res.json());
+  } catch (e) { /* transient; retried on next poll */ }
+}
+
+function renderNetworkStatus(s) {
+  const pill = document.getElementById('guard-pill');
+  const setLink = document.getElementById('guard-sethome-link');
+  const banner = document.getElementById('guard-banner');
+  const state = s.state;
+
+  // Header pill
+  if (state === 'home') {
+    pill.textContent = 'Home';
+    pill.className = 'pill ok';
+    pill.style.display = 'inline-block';
+    setLink.style.display = 'none';
+  } else if (state === 'away') {
+    pill.textContent = 'Away — paused';
+    pill.className = 'pill medium';
+    pill.style.display = 'inline-block';
+    setLink.style.display = 'none';
+  } else if (state === 'offline') {
+    pill.textContent = 'Offline';
+    pill.className = 'pill suppressed';
+    pill.style.display = 'inline-block';
+    setLink.style.display = 'none';
+  } else { // unguarded
+    pill.style.display = 'none';
+    // Offer one-click setup via a subtle header link (unless pinned by env).
+    setLink.style.display = (s.source === 'env') ? 'none' : 'inline-block';
+  }
+
+  // Content banner
+  if (state === 'away' || state === 'offline') {
+    banner.className = 'banner warn';
+    banner.textContent = 'Not on your home network — monitoring is paused. '
+      + 'Data collection resumes automatically at home.';
+    banner.style.display = 'block';
+  } else if (state === 'unguarded' && s.source !== 'env' && !guardBannerDismissed) {
+    banner.className = 'banner info';
+    banner.innerHTML = '';
+    const msg = document.createElement('span');
+    msg.textContent = 'Monitor only at home? Pin this network so monitoring '
+      + 'auto-pauses when you take this laptop elsewhere. ';
+    const btn = document.createElement('button');
+    btn.className = 'nav-btn';
+    btn.style.cssText = 'padding:4px 10px; font-size:11px; margin-left:6px;';
+    btn.textContent = 'Set current network as home';
+    btn.onclick = setHomeNetwork;
+    const dismiss = document.createElement('a');
+    dismiss.href = '#';
+    dismiss.style.cssText = 'margin-left:10px; font-size:11px; color:var(--muted);';
+    dismiss.textContent = 'dismiss';
+    dismiss.onclick = (e) => { e.preventDefault(); guardBannerDismissed = true; banner.style.display = 'none'; };
+    banner.appendChild(msg);
+    banner.appendChild(btn);
+    banner.appendChild(dismiss);
+    banner.style.display = 'block';
+  } else if (state === 'home' && s.source === 'db') {
+    // At home and pinned via DB: offer a small clear link.
+    banner.className = 'banner info';
+    banner.innerHTML = '';
+    const msg = document.createElement('span');
+    msg.textContent = 'Monitoring is pinned to this home network. ';
+    const clear = document.createElement('a');
+    clear.href = '#';
+    clear.style.cssText = 'font-size:11px; color:var(--accent-2);';
+    clear.textContent = 'clear';
+    clear.onclick = (e) => { e.preventDefault(); clearHomeNetwork(); };
+    banner.appendChild(msg);
+    banner.appendChild(clear);
+    banner.style.display = guardHomeBannerDismissed ? 'none' : 'block';
+  } else {
+    banner.style.display = 'none';
+  }
+}
+
+let guardBannerDismissed = false;
+let guardHomeBannerDismissed = false;
+
+async function setHomeNetwork() {
+  try {
+    const res = await fetch('/api/network/set-home', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.detail || 'Could not set home network.');
+      return;
+    }
+    guardBannerDismissed = false;
+    renderNetworkStatus(data);
+  } catch (e) {
+    alert('Could not set home network.');
+  }
+}
+
+async function clearHomeNetwork() {
+  try {
+    const res = await fetch('/api/network/clear-home', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.detail || 'Could not clear home network.');
+      return;
+    }
+    guardHomeBannerDismissed = false;
+    renderNetworkStatus(data);
+  } catch (e) {
+    alert('Could not clear home network.');
+  }
+}
+
 // Init
 document.addEventListener('DOMContentLoaded', () => {
   initCharts();
   loadStats();
   loadTrends();
   loadRecentAlerts();
+  loadNetworkStatus();
   connect();
 
   setInterval(() => { loadStats(); loadRecentAlerts(); }, 30000);
   setInterval(loadTrends, 60000);
+  setInterval(loadNetworkStatus, 15000);
 });
 
 document.getElementById('search-query').addEventListener('keypress', e => {

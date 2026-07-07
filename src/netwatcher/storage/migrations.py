@@ -1,7 +1,7 @@
 """Database schema migrations for netwatcher."""
 
 # Current schema version - increment when adding new migrations
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Migration scripts keyed by version number
 # Each migration should be idempotent and include all DDL for that version
@@ -156,5 +156,14 @@ MIGRATIONS: dict[int, str] = {
         digest_json TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_reports_generated_at ON reports(generated_at);
+    """,
+    3: """
+    -- Application settings: small key/value store for persisted runtime state
+    -- (e.g. the home-network gateway MAC for the away-from-home guard). The DB
+    -- is used rather than a dotfile because ~/.netwatcher is root-owned.
+    CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
     """,
 }

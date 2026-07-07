@@ -260,7 +260,8 @@ class TestMigrationV2:
             version = event_loop.run_until_complete(db.fetch_one(
                 "SELECT MAX(version) AS v FROM schema_version"
             ))
-            assert version["v"] == 2
+            # Migration v2 (reports) must have run; later migrations may bump higher.
+            assert version["v"] >= 2
         finally:
             event_loop.run_until_complete(db.close())
 

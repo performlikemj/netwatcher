@@ -214,6 +214,55 @@ the authoritative list). The ones you're most likely to touch:
 | `NETWATCH_IDS_SURICATA_EVE` | `/var/log/suricata/eve.json` | Path Suricata writes `eve.json` to |
 | `NETWATCH_IDS_MIN_PRIORITY` | `3` | Drop IDS alerts less severe than this priority |
 | `NETWATCH_IDS_CORRELATION_WINDOW` | `5.0` | Seconds around an IDS alert used to gather enrichment context |
+| `NETWATCH_HOME_GATEWAY_IP` | (empty) | Pin the home network by gateway IP (primary fingerprint); overrides the dashboard value (see below) |
+| `NETWATCH_HOME_GATEWAY_MAC` | (empty) | Optionally strengthen the pin with the gateway MAC; overrides the dashboard value (see below) |
+
+## Taking your laptop away from home
+
+Netwatcher is built to watch *your* network. If you carry the same laptop to a
+cafe or the office, capturing those foreign networks pollutes your device
+inventory and traffic baselines — and sniffing a network you don't own is poor
+etiquette. The **home-network guard** handles this automatically.
+
+**How it works.** Netwatcher fingerprints your network by its default gateway
+(your router) rather than the Wi-Fi name — SSIDs can be duplicated or spoofed,
+and modern macOS won't even let a background service read the SSID without
+Location permission. The fingerprint is a *hybrid* of two signals:
+
+- The gateway's **IP address**, always readable while you're online. This is the
+  primary signal.
+- The gateway's **MAC address**, which is a stronger identifier (an IP can be
+  reused by a different router elsewhere) but isn't always readable — some
+  runtime contexts show an empty ARP cache, and some routers (e.g. Cisco HSRP
+  virtual gateways) filter the probes used to read it.
+
+When the MAC can be read on both your saved home network and the current one, it
+decides. When it can't, the gateway IP decides. The MAC strengthens the verdict
+but never gates it: this is a data-hygiene guard, not a security control, so it
+deliberately errs toward *keeping monitoring on at home* rather than risk a false
+pause. Every 15 seconds the guard checks the current gateway:
+
+- **On your home network** → monitoring runs normally. The header shows a green
+  **Home** pill.
+- **On any other network** → monitoring pauses. No packets are analyzed, no
+  devices or alerts are recorded. The header shows **Away — paused** and a
+  banner explains the pause.
+- **Offline** (no network) → monitoring pauses (**Offline** pill).
+
+When you get home, monitoring resumes on its own within a few seconds.
+
+**One-click setup.** Until you tell it which network is home, the guard is off
+and netwatcher monitors everywhere (the original behavior). While on your home
+network, click **Set current network as home** in the header (or the banner on
+the Overview). That's it — the choice is saved and survives restarts. To undo
+it, use the **clear** link shown while at home.
+
+**Pinning via environment.** For headless setups you can pin the home gateway
+directly with `NETWATCH_HOME_GATEWAY_IP` (e.g. `10.0.0.1`) and/or
+`NETWATCH_HOME_GATEWAY_MAC` (lowercase `aa:bb:cc:dd:ee:ff`). Setting the IP alone
+is enough; add the MAC for a stronger match where it's readable. When either is
+set it takes precedence over the dashboard value and the dashboard controls are
+disabled.
 
 ## Going deeper
 

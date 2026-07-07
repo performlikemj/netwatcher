@@ -40,6 +40,9 @@ class Settings:
     ids_snort_alert_file: str
     ids_correlation_window: float
     ids_min_priority: int
+    # Home-network guard
+    home_gateway_mac: str
+    home_gateway_ip: str
 
 
 def _default_ai_helper_path() -> str:
@@ -87,4 +90,11 @@ def load_settings() -> Settings:
         ids_snort_alert_file=os.getenv("NETWATCH_IDS_SNORT_ALERT_FILE", "/var/log/snort/alert"),
         ids_correlation_window=float(os.getenv("NETWATCH_IDS_CORRELATION_WINDOW", "5.0")),
         ids_min_priority=int(os.getenv("NETWATCH_IDS_MIN_PRIORITY", "3")),
+        # Home-network guard. Empty means "use the DB value"; if both the env var
+        # and the DB value are empty the guard is disabled and we monitor
+        # everywhere (the original behavior). The env vars, when set, win. The
+        # gateway IP is the primary fingerprint; the MAC strengthens it when
+        # readable (see network_identity).
+        home_gateway_mac=os.getenv("NETWATCH_HOME_GATEWAY_MAC", "").strip().lower(),
+        home_gateway_ip=os.getenv("NETWATCH_HOME_GATEWAY_IP", "").strip(),
     )

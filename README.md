@@ -51,6 +51,7 @@ Environment knobs:
 - `NETWATCH_STREAM_INTERVAL` (default `1.0`): dashboard emit interval (seconds)
 - `NETWATCH_NOTIFY_URLS` (comma-separated Apprise URLs, default empty): e.g. `mailto://me@home`, `pushover://token/user`, `slack://token/chan`
 - `NETWATCH_NOTIFY_COOLDOWN` (default `300`): seconds to suppress repeat notifications for same alert key
+- `NETWATCH_HOME_GATEWAY_IP` / `NETWATCH_HOME_GATEWAY_MAC` (default empty): pin the home network so monitoring auto-pauses away from home. The gateway IP is the primary fingerprint; the MAC strengthens it when readable. Either overrides the value set from the dashboard (see the "Taking your laptop away from home" section in `docs/USER-GUIDE.md`)
 
 ## macOS app bundle (drag to /Applications)
 Build a self-contained app bundle that runs from `/Applications` and prompts for admin credentials:

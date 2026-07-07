@@ -884,3 +884,35 @@ class ReportRepository:
             summary_markdown=row.get("summary_markdown"),
             digest_json=row.get("digest_json"),
         )
+
+
+class SettingsRepository:
+    """Key/value store for small pieces of persisted runtime state.
+
+    Backed by the ``app_settings`` table. Used, for example, to remember the
+    home-network gateway MAC so the away-from-home guard survives restarts.
+    """
+
+    def __init__(self, db: Database):
+        self.db = db
+
+    async def get(self, key: str) -> str | None:
+        """Return the stored value for a key, or None if unset."""
+        row = await self.db.fetch_one(
+            "SELECT value FROM app_settings WHERE key = ?", (key,)
+        )
+        return row["value"] if row else None
+
+    async def set(self, key: str, value: str) -> None:
+        """Insert or replace the value for a key."""
+        await self.db.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        await self.db.commit()
+
+    async def delete(self, key: str) -> None:
+        """Remove a key if present (no-op when absent)."""
+        await self.db.execute("DELETE FROM app_settings WHERE key = ?", (key,))
+        await self.db.commit()
