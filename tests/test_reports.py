@@ -141,7 +141,39 @@ class TestGatherDigest:
             # Severity legend must be present so the model labels correctly.
             assert "1=low, 2=medium, 3=high, 4=critical" in prompt
             assert "severity_label" in prompt
-            assert len(prompt) <= 6000
+            assert len(prompt) <= 3000
+        finally:
+            event_loop.run_until_complete(db.close())
+
+    def test_render_prompt_fits_budget_and_drops_uuids(self, temp_db, event_loop):
+        """A digest with 500 alerts must render a compact, UUID-free prompt."""
+        db = Database(temp_db)
+        event_loop.run_until_complete(db.initialize())
+        try:
+            now = time.time()
+            alert_repo = AlertRepository(db)
+
+            async def seed_many():
+                for i in range(500):
+                    await alert_repo.create(Alert(
+                        alert_type="port_scan",
+                        title=f"Scan {i} from host",
+                        severity=(i % 4) + 1,
+                        src_ip=f"192.168.1.{i % 254}",
+                        timestamp=now - i,
+                    ))
+
+            event_loop.run_until_complete(seed_many())
+            gen = _make_generator(db)
+            digest = event_loop.run_until_complete(gen.gather_digest(hours=24))
+            assert digest["total_alerts"] == 500
+
+            prompt = gen.render_prompt(digest)
+            assert len(prompt) < 3000
+            # No UUIDs leak into the prompt (the full digest keeps them).
+            assert "uuid" not in prompt.lower()
+            for a in digest["top_alerts"]:
+                assert a["uuid"] not in prompt
         finally:
             event_loop.run_until_complete(db.close())
 

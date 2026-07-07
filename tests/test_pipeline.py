@@ -92,6 +92,7 @@ class TestDrainDetectorAlerts:
         db = self._setup_db(api, temp_db, event_loop)
         api.rule_engine = None
         api._detector_alert_q.clear()
+        api._alert_persist_times.clear()  # isolate shared persistence-cooldown state
         api._detector_alert_q.append(DetectorAlert(
             alert_type="dns_high_entropy",
             title="High entropy from 10.0.0.5",
@@ -114,6 +115,39 @@ class TestDrainDetectorAlerts:
         assert rows[0].severity == 3
         assert rows[0].raw_data == {"entropy": 3.9}
 
+        event_loop.run_until_complete(db.close())
+        api.db = None
+        api.alert_repo = None
+
+    def test_drain_cooldown_dedupes_burst(self, temp_db, event_loop):
+        """A flood of same-key detector alerts in one drain -> a single row."""
+        import netwatcher.api as api
+
+        db = self._setup_db(api, temp_db, event_loop)
+        api.rule_engine = None
+        api._detector_alert_q.clear()
+        api._alert_persist_times.clear()
+
+        # Simulate a connection_burst re-firing on every packet from one host.
+        for _ in range(200):
+            api._detector_alert_q.append(DetectorAlert(
+                alert_type="connection_burst",
+                title="Connection burst from 10.0.0.7",
+                src_ip="10.0.0.7",
+                severity=2,
+            ))
+
+        notifications = event_loop.run_until_complete(api._drain_detector_alerts())
+        # The queue is fully drained (notify path ungated; notifier dedupes).
+        assert len(notifications) == 200
+
+        async def fetch():
+            return await api.alert_repo.search(alert_type="connection_burst")
+
+        rows = event_loop.run_until_complete(fetch())
+        assert len(rows) == 1
+
+        api._alert_persist_times.clear()
         event_loop.run_until_complete(db.close())
         api.db = None
         api.alert_repo = None
@@ -163,6 +197,73 @@ class TestDrainDetectorAlerts:
         event_loop.run_until_complete(db.close())
         api.db = None
         api.alert_repo = None
+
+
+class TestAlertPersistCooldown:
+    def _setup_db(self, api, temp_db, event_loop):
+        from netwatcher.storage.database import Database
+        from netwatcher.storage.repositories import AlertRepository
+
+        db = Database(temp_db)
+        event_loop.run_until_complete(db.initialize())
+        api.db = db
+        api.alert_repo = AlertRepository(db)
+        return db
+
+    def test_cooldown_dedupes_persistence(self, temp_db, event_loop):
+        import netwatcher.api as api
+        from netwatcher.storage.repositories import Alert
+
+        db = self._setup_db(api, temp_db, event_loop)
+        api._alert_persist_times.clear()
+        window = api.settings.window_seconds
+        alert_data = {"type": "port_scan", "src_ip": "10.0.0.9", "unique_ports": 25}
+
+        async def persist_if_eligible(now):
+            if api._should_persist_alert(alert_data, now=now):
+                await api.alert_repo.create(Alert(
+                    alert_type=alert_data["type"],
+                    title="scan",
+                    src_ip=alert_data["src_ip"],
+                    severity=2,
+                    raw_data=alert_data,
+                ))
+
+        async def count():
+            return len(await api.alert_repo.search(alert_type="port_scan"))
+
+        t0 = 1000.0
+        # Same alert twice within the cooldown window -> a single DB row.
+        event_loop.run_until_complete(persist_if_eligible(t0))
+        event_loop.run_until_complete(persist_if_eligible(t0 + 1))
+        assert event_loop.run_until_complete(count()) == 1
+
+        # After the cooldown expires the same condition persists again.
+        event_loop.run_until_complete(persist_if_eligible(t0 + window + 1))
+        assert event_loop.run_until_complete(count()) == 2
+
+        api._alert_persist_times.clear()
+        event_loop.run_until_complete(db.close())
+        api.db = None
+        api.alert_repo = None
+
+    def test_distinct_keys_not_deduped(self, event_loop):
+        import netwatcher.api as api
+
+        api._alert_persist_times.clear()
+        t0 = 2000.0
+        # Different source IPs are independent keys.
+        assert api._should_persist_alert(
+            {"type": "port_scan", "src_ip": "10.0.0.1", "unique_ports": 25}, now=t0
+        )
+        assert api._should_persist_alert(
+            {"type": "port_scan", "src_ip": "10.0.0.2", "unique_ports": 25}, now=t0
+        )
+        # Same key again within the window is gated.
+        assert not api._should_persist_alert(
+            {"type": "port_scan", "src_ip": "10.0.0.1", "unique_ports": 27}, now=t0 + 1
+        )
+        api._alert_persist_times.clear()
 
 
 @pytest.fixture

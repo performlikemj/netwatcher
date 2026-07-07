@@ -32,6 +32,20 @@ rules:
         operator: eq
         value: "192.168.1.50"
 
+  # Suppression: a trusted external service that opens many short-lived
+  # connections looks like a port scan. Real example from this machine:
+  # Claude API usage (api.anthropic.com, 160.79.104.10) spreads across many
+  # ephemeral ports and trips "port_scan". Mute those false positives by
+  # source IP so genuine scans from other hosts still alert.
+  - id: suppress_anthropic_api_port_scan
+    name: "Suppress port-scan false positives from Claude API"
+    type: suppression
+    alert_type: port_scan
+    conditions:
+      - field: src_ip
+        operator: eq
+        value: "160.79.104.10"
+
   # Detection: flag any host reaching out to SSH on an external network.
   - id: detect_external_ssh
     name: "Outbound SSH to external network"

@@ -89,6 +89,15 @@ flow_aggregator = FlowAggregator()
 _dns_buffer: deque = deque(maxlen=10000)
 _detector_alert_q: deque = deque(maxlen=10000)
 
+# Analyzer alerts are recomputed from a 60s sliding window on every snapshot, so
+# an ongoing condition (e.g. steady HTTPS traffic that looks like a port scan)
+# reappears in each _alert_loop tick and would be re-persisted ~once per second.
+# This gate persists at most one row per (type, src_ip[, port bucket]) per
+# cooldown window. It is a SEPARATE gate from notify.Notifier's dedupe (which
+# covers the notification path only) -- do not conflate the two.
+_alert_persist_times: dict[str, float] = {}
+_ALERT_PERSIST_KEYS_MAX = 10000  # prune when the key table grows past this
+
 # Rule engine (initialized on startup)
 rule_engine: RuleEngine | None = None
 
@@ -374,7 +383,13 @@ async def _drain_detector_alerts() -> list[dict]:
         if _is_suppressed(gate_dict):
             continue
 
-        if alert_repo:
+        # Detectors emit per-event with NO internal cooldown: an ongoing
+        # connection burst, beacon, or DNS flood re-fires on every matching
+        # packet (verified in detectors/*.py). Apply the same persistence
+        # cooldown as analyzer alerts so an ongoing condition yields ~1 row
+        # per window instead of one per packet. The notify path below is left
+        # ungated -- notify.Notifier applies its own separate cooldown.
+        if alert_repo and _should_persist_alert(gate_dict):
             try:
                 await alert_repo.create(_detector_alert_to_alert(da))
             except Exception:
@@ -403,9 +418,14 @@ async def _alert_loop():
             # Gate analyzer alerts through the rules engine
             kept_alerts = [a for a in alerts if not _is_suppressed(a)]
 
-            # Persist analyzer alerts to database
+            # Persist analyzer alerts to database, deduped by the persistence
+            # cooldown so an ongoing condition is not re-persisted every tick.
+            # (The notify path below still sees every kept alert; the notifier
+            # applies its own separate cooldown.)
             if kept_alerts and alert_repo:
                 for alert_data in kept_alerts:
+                    if not _should_persist_alert(alert_data):
+                        continue
                     alert = Alert(
                         alert_type=alert_data.get("type", "unknown"),
                         title=_alert_title(alert_data),
@@ -582,6 +602,49 @@ def _alert_title(alert_data: dict) -> str:
         return f"Traffic spike from {src_ip} ({max_pkt} bytes)"
     else:
         return f"{alert_type} alert from {src_ip}"
+
+
+def _alert_persist_key(alert_data: dict) -> str:
+    """Build the dedupe key for an analyzer alert's persistence cooldown.
+
+    Mirrors notify.Notifier._alert_key. For port scans the port count fluctuates
+    tick to tick, so it is bucketed coarsely (per 10) to keep an ongoing scan
+    mapped to a single stable key instead of churning a new row each time.
+    """
+    parts = [str(alert_data.get("type", "")), str(alert_data.get("src_ip", ""))]
+    if alert_data.get("type") == "port_scan":
+        try:
+            parts.append(str(int(alert_data.get("unique_ports", 0)) // 10))
+        except (TypeError, ValueError):
+            parts.append("0")
+    return "|".join(parts)
+
+
+def _should_persist_alert(alert_data: dict, now: float | None = None) -> bool:
+    """Return True at most once per cooldown window for a given alert key.
+
+    Prevents the analyzer's sliding-window alerts from being re-persisted on
+    every stream tick. The cooldown defaults to the analysis window so an
+    ongoing condition yields roughly one row per window instead of one per
+    second. Stale keys are pruned occasionally to bound memory.
+    """
+    now = time.time() if now is None else now
+    cooldown = settings.window_seconds
+    key = _alert_persist_key(alert_data)
+
+    last = _alert_persist_times.get(key)
+    if last is not None and now - last < cooldown:
+        return False
+
+    _alert_persist_times[key] = now
+
+    if len(_alert_persist_times) > _ALERT_PERSIST_KEYS_MAX:
+        cutoff = now - cooldown
+        stale = [k for k, ts in _alert_persist_times.items() if ts < cutoff]
+        for k in stale:
+            del _alert_persist_times[k]
+
+    return True
 
 
 def _alert_severity(alert_data: dict) -> int:
